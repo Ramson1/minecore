@@ -1,0 +1,322 @@
+{
+  "schema": 1,
+  "generator": "hand-authored from lib/visual/photos.ts (Pexels License, downloaded at w=2400)",
+  "licence": "Pexels License (all photos). See per-entry photographer attribution.",
+  "directory": "public/images/design-refresh/",
+  "count": 22,
+  "totalBytes": 10701178,
+  "captionRoles": {
+    "FACILITY": "Illustrative · data-centre environment",
+    "HARDWARE": "Illustrative hardware · not the exact model"
+  },
+  "outputs": [
+    {
+      "key": "hero-data-centre-aisle",
+      "file": "hero-data-centre-aisle.jpg",
+      "src": "/images/design-refresh/hero-data-centre-aisle.jpg",
+      "bytes": 284125,
+      "alt": "Long aisle of illuminated server racks inside a data centre",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 17489163,
+        "photographer": "panumas nikhomkhai",
+        "sourceUrl": "https://www.pexels.com/photo/17489163/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-rack-rows",
+      "file": "facility-rack-rows.jpg",
+      "src": "/images/design-refresh/facility-rack-rows.jpg",
+      "bytes": 666087,
+      "alt": "Rows of server racks with cable management in a data centre",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 17489160,
+        "photographer": "panumas nikhomkhai",
+        "sourceUrl": "https://www.pexels.com/photo/17489160/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-rack-closeup",
+      "file": "facility-rack-closeup.jpg",
+      "src": "/images/design-refresh/facility-rack-closeup.jpg",
+      "bytes": 330606,
+      "alt": "Close-up of a server rack with network equipment and cabling",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 17489150,
+        "photographer": "panumas nikhomkhai",
+        "sourceUrl": "https://www.pexels.com/photo/17489150/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-rack-blue-grid",
+      "file": "facility-rack-blue-grid.jpg",
+      "src": "/images/design-refresh/facility-rack-blue-grid.jpg",
+      "bytes": 566580,
+      "alt": "Server racks lit in blue along a data-centre corridor",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 17489153,
+        "photographer": "panumas nikhomkhai",
+        "sourceUrl": "https://www.pexels.com/photo/17489153/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-rack-perforated",
+      "file": "facility-rack-perforated.jpg",
+      "src": "/images/design-refresh/facility-rack-perforated.jpg",
+      "bytes": 253354,
+      "alt": "Perforated doors of server cabinets in a data hall",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 17489156,
+        "photographer": "panumas nikhomkhai",
+        "sourceUrl": "https://www.pexels.com/photo/17489156/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-technician-console",
+      "file": "facility-technician-console.jpg",
+      "src": "/images/design-refresh/facility-technician-console.jpg",
+      "bytes": 253539,
+      "alt": "Technician working at a console beside server racks",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 37605911,
+        "photographer": "panumas nikhomkhai",
+        "sourceUrl": "https://www.pexels.com/photo/37605911/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-network-rack",
+      "file": "facility-network-rack.jpg",
+      "src": "/images/design-refresh/facility-network-rack.jpg",
+      "bytes": 363576,
+      "alt": "Blue-lit network rack with active equipment in a secure data centre",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 37730211,
+        "photographer": "panumas nikhomkhai",
+        "sourceUrl": "https://www.pexels.com/photo/37730211/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-data-hall-blue",
+      "file": "facility-data-hall-blue.jpg",
+      "src": "/images/design-refresh/facility-data-hall-blue.jpg",
+      "bytes": 179120,
+      "alt": "Close-up of server racks with active equipment in a data centre",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 37730212,
+        "photographer": "panumas nikhomkhai",
+        "sourceUrl": "https://www.pexels.com/photo/37730212/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-rack-units",
+      "file": "hardware-rack-units.jpg",
+      "src": "/images/design-refresh/hardware-rack-units.jpg",
+      "bytes": 262570,
+      "alt": "Close-up of a mining rig frame holding graphics cards",
+      "caption": "Illustrative hardware · not the exact model",
+      "source": {
+        "pexelsId": 1148820,
+        "photographer": "panumas nikhomkhai",
+        "sourceUrl": "https://www.pexels.com/photo/1148820/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "auth-network-racks",
+      "file": "auth-network-racks.jpg",
+      "src": "/images/design-refresh/auth-network-racks.jpg",
+      "bytes": 226035,
+      "alt": "Modern server room featuring network equipment with blue illumination",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 17323801,
+        "photographer": "panumas nikhomkhai",
+        "sourceUrl": "https://www.pexels.com/photo/17323801/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-data-hall",
+      "file": "facility-data-hall.jpg",
+      "src": "/images/design-refresh/facility-data-hall.jpg",
+      "bytes": 974543,
+      "alt": "Data-centre hall lined with rows of server cabinets",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 4508751,
+        "photographer": "Brett Sayles",
+        "sourceUrl": "https://www.pexels.com/photo/4508751/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-fiber-patch",
+      "file": "facility-fiber-patch.jpg",
+      "src": "/images/design-refresh/facility-fiber-patch.jpg",
+      "bytes": 271698,
+      "alt": "Fibre patch cables connected to a network distribution panel",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 2881229,
+        "photographer": "Brett Sayles",
+        "sourceUrl": "https://www.pexels.com/photo/2881229/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-patch-panel",
+      "file": "facility-patch-panel.jpg",
+      "src": "/images/design-refresh/facility-patch-panel.jpg",
+      "bytes": 389904,
+      "alt": "Network patch panel with connected ethernet cables",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 38246354,
+        "photographer": "Omar Ashraf",
+        "sourceUrl": "https://www.pexels.com/photo/38246354/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "facility-engineer-laptop",
+      "file": "facility-engineer-laptop.jpg",
+      "src": "/images/design-refresh/facility-engineer-laptop.jpg",
+      "bytes": 535624,
+      "alt": "Engineer working on a laptop beside server racks",
+      "caption": "Illustrative · data-centre environment",
+      "source": {
+        "pexelsId": 1181354,
+        "photographer": "Christina Morillo",
+        "sourceUrl": "https://www.pexels.com/photo/1181354/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-gpu-white",
+      "file": "hardware-gpu-white.jpg",
+      "src": "/images/design-refresh/hardware-gpu-white.jpg",
+      "bytes": 1124100,
+      "alt": "White triple-fan graphics card on a neutral background",
+      "caption": "Illustrative hardware · not the exact model",
+      "source": {
+        "pexelsId": 32728404,
+        "photographer": "Andrey Matveev",
+        "sourceUrl": "https://www.pexels.com/photo/32728404/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-gpu-triple-fan",
+      "file": "hardware-gpu-triple-fan.jpg",
+      "src": "/images/design-refresh/hardware-gpu-triple-fan.jpg",
+      "bytes": 840334,
+      "alt": "Graphics card with three cooling fans",
+      "caption": "Illustrative hardware · not the exact model",
+      "source": {
+        "pexelsId": 33022723,
+        "photographer": "Andrey Matveev",
+        "sourceUrl": "https://www.pexels.com/photo/33022723/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-liquid-cooler",
+      "file": "hardware-liquid-cooler.jpg",
+      "src": "/images/design-refresh/hardware-liquid-cooler.jpg",
+      "bytes": 536473,
+      "alt": "Graphics card fitted with a liquid cooling system",
+      "caption": "Illustrative hardware · not the exact model",
+      "source": {
+        "pexelsId": 27350790,
+        "photographer": "Andrey Matveev",
+        "sourceUrl": "https://www.pexels.com/photo/27350790/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-gpu-dual",
+      "file": "hardware-gpu-dual.jpg",
+      "src": "/images/design-refresh/hardware-gpu-dual.jpg",
+      "bytes": 357900,
+      "alt": "Dual-fan graphics card close-up",
+      "caption": "Illustrative hardware · not the exact model",
+      "source": {
+        "pexelsId": 6704953,
+        "photographer": "Sergei Starostin",
+        "sourceUrl": "https://www.pexels.com/photo/6704953/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-gpu-stacked",
+      "file": "hardware-gpu-stacked.jpg",
+      "src": "/images/design-refresh/hardware-gpu-stacked.jpg",
+      "bytes": 577333,
+      "alt": "Stacked graphics cards mounted in a rig frame",
+      "caption": "Illustrative hardware · not the exact model",
+      "source": {
+        "pexelsId": 6704947,
+        "photographer": "Sergei Starostin",
+        "sourceUrl": "https://www.pexels.com/photo/6704947/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-liquid-cooler-rgb",
+      "file": "hardware-liquid-cooler-rgb.jpg",
+      "src": "/images/design-refresh/hardware-liquid-cooler-rgb.jpg",
+      "bytes": 578847,
+      "alt": "Graphics card with an illuminated liquid cooling block",
+      "caption": "Illustrative hardware · not the exact model",
+      "source": {
+        "pexelsId": 34552788,
+        "photographer": "Matheus Bertelli",
+        "sourceUrl": "https://www.pexels.com/photo/34552788/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-liquid-cooler-display",
+      "file": "hardware-liquid-cooler-display.jpg",
+      "src": "/images/design-refresh/hardware-liquid-cooler-display.jpg",
+      "bytes": 236506,
+      "alt": "Liquid-cooled graphics card with an integrated display",
+      "caption": "Illustrative hardware · not the exact model",
+      "source": {
+        "pexelsId": 34552804,
+        "photographer": "Matheus Bertelli",
+        "sourceUrl": "https://www.pexels.com/photo/34552804/",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-gpu-fan-macro",
+      "file": "hardware-gpu-fan-macro.jpg",
+      "src": "/images/design-refresh/hardware-gpu-fan-macro.jpg",
+      "bytes": 892324,
+      "alt": "Macro view of a graphics card cooling fan",
+      "caption": "Illustrative hardware · not the exact model",
+      "source": {
+        "pexelsId": 35569902,
+        "photographer": "Natalia S",
+        "sourceUrl": "https://www.pexels.com/photo/35569902/",
+        "licence": "Pexels License"
+      }
+    }
+  ]
+}

@@ -1,0 +1,133 @@
+{
+  "schema": 1,
+  "generator": "scripts/build-slab-textures.mjs",
+  "settings": {
+    "width": 1024,
+    "height": 768,
+    "format": "webp",
+    "quality": 78,
+    "qualityOverrides": {
+      "hardware-gpu-white": "60"
+    },
+    "filter": "scale=1024:768:force_original_aspect_ratio=increase,crop=1024:768,eq=saturation=0.82:contrast=1.06:brightness=-0.07"
+  },
+  "outputs": [
+    {
+      "key": "hardware-gpu-white",
+      "path": "/textures/slab/hardware-gpu-white.webp",
+      "width": 1024,
+      "height": 768,
+      "quality": 60,
+      "bytes": 134672,
+      "sha256": "b85daceac586a2580cd4f6dbdb5f0c771a18b07917fb9365f8dcffa4d45bd348",
+      "source": {
+        "file": "public/images/design-refresh/hardware-gpu-white.jpg",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-gpu-triple-fan",
+      "path": "/textures/slab/hardware-gpu-triple-fan.webp",
+      "width": 1024,
+      "height": 768,
+      "quality": 78,
+      "bytes": 128510,
+      "sha256": "0039386d99ceebff4225265c0092755dda9eea37e68674fa0842f12e3e0e534f",
+      "source": {
+        "file": "public/images/design-refresh/hardware-gpu-triple-fan.jpg",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-gpu-dual",
+      "path": "/textures/slab/hardware-gpu-dual.webp",
+      "width": 1024,
+      "height": 768,
+      "quality": 78,
+      "bytes": 59878,
+      "sha256": "d1777cd9312b2ea800bf90d675a2aacc1f2b800b1c330187d1b1ed1336a33257",
+      "source": {
+        "file": "public/images/design-refresh/hardware-gpu-dual.jpg",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-gpu-stacked",
+      "path": "/textures/slab/hardware-gpu-stacked.webp",
+      "width": 1024,
+      "height": 768,
+      "quality": 78,
+      "bytes": 54868,
+      "sha256": "30dd67dd2e5d439481aff4745a8b65ad0c460dc014d8c3d9700811dabacdfa7d",
+      "source": {
+        "file": "public/images/design-refresh/hardware-gpu-stacked.jpg",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-liquid-cooler",
+      "path": "/textures/slab/hardware-liquid-cooler.webp",
+      "width": 1024,
+      "height": 768,
+      "quality": 78,
+      "bytes": 83358,
+      "sha256": "811692bac394d3c8a89fa78e404444597078610c53e144fe2ca7c1b41fb3a23c",
+      "source": {
+        "file": "public/images/design-refresh/hardware-liquid-cooler.jpg",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-liquid-cooler-rgb",
+      "path": "/textures/slab/hardware-liquid-cooler-rgb.webp",
+      "width": 1024,
+      "height": 768,
+      "quality": 78,
+      "bytes": 34208,
+      "sha256": "e4e3fc16cc4ced31a1a4db739777cd32ab1090881e2a512e87cfb2e04245d0d0",
+      "source": {
+        "file": "public/images/design-refresh/hardware-liquid-cooler-rgb.jpg",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-liquid-cooler-display",
+      "path": "/textures/slab/hardware-liquid-cooler-display.webp",
+      "width": 1024,
+      "height": 768,
+      "quality": 78,
+      "bytes": 36874,
+      "sha256": "56a558033932703d1c73a2a303b60ac0d9d10a307bd4713104c924d374a678ef",
+      "source": {
+        "file": "public/images/design-refresh/hardware-liquid-cooler-display.jpg",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-gpu-fan-macro",
+      "path": "/textures/slab/hardware-gpu-fan-macro.webp",
+      "width": 1024,
+      "height": 768,
+      "quality": 78,
+      "bytes": 90938,
+      "sha256": "ab92aefb0a340c947a64c8e659ba06ddf928dc8b8996f5b4afcea27ef3ec7505",
+      "source": {
+        "file": "public/images/design-refresh/hardware-gpu-fan-macro.jpg",
+        "licence": "Pexels License"
+      }
+    },
+    {
+      "key": "hardware-rack-units",
+      "path": "/textures/slab/hardware-rack-units.webp",
+      "width": 1024,
+      "height": 768,
+      "quality": 78,
+      "bytes": 39450,
+      "sha256": "8dbc39ffedc515522c8d15a3502a0148d0d0c7eee86caf92223ce26784d4ab83",
+      "source": {
+        "file": "public/images/design-refresh/hardware-rack-units.jpg",
+        "licence": "Pexels License"
+      }
+    }
+  ]
+}

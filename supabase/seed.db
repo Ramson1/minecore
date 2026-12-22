@@ -1,0 +1,2574 @@
+-- =====================================================================
+-- MineCore - seed.db
+-- Supabase SQL Editor bootstrap (single file, safe to run more than once)
+--
+-- What this file creates:
+--   1. All tables, prefixed minecore_
+--   2. Self-hosted auth (NO Supabase Auth): password hashes, sessions,
+--      email verification codes, password reset codes, terms acceptance
+--   3. Wallet, deposit, withdrawal, contract/subscription purchase,
+--      accrual and subscription-expiry functions
+--   4. Storage buckets (minecore-*)
+--   5. Row Level Security (only the server-side service_role key can
+--      read or write; anon/authenticated get no access)
+--   6. Reference data: permissions, roles, settings, legal documents
+--      (Terms and Conditions, Privacy Policy, Mining Risk Disclosure),
+--      machine catalogue and two starter admin accounts.
+--
+-- Sign-in for the starter accounts (change these passwords after the
+-- first login):
+--   super@minecore.io  / MineCore#2026  (super_admin, code MC-ROOT-0001)
+--   admin@minecore.io  / MineCore#2026  (operations_admin, code MC-GOLD-4821)
+--
+-- Notes:
+--   - Passwords are hashed in the app with scrypt (format
+--     scrypt$N$r$p$salt$key). Verification codes and session tokens are
+--     stored as SHA-256 hex.
+--   - Wallet amounts use numeric(24,8). All money movement happens inside
+--     the minecore_* functions below so rows stay consistent.
+-- =====================================================================
+
+-- ---------------------------------------------------------------------
+-- 0. Helpers
+-- ---------------------------------------------------------------------
+
+create or replace function public.minecore_set_updated_at()
+returns trigger
+language plpgsql
+as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+-- plpgsql so these helpers can be defined before the settings table exists.
+create or replace function public.minecore_setting(p_key text)
+returns jsonb
+language plpgsql
+stable
+as $$
+declare
+  v jsonb;
+begin
+  select value into v from public.minecore_system_settings where key = p_key;
+  return v;
+end;
+$$;
+
+create or replace function public.minecore_coin_price(p_coin text)
+returns numeric
+language plpgsql
+stable
+as $$
+declare
+  v numeric;
+begin
+  v := coalesce((public.minecore_setting('coinPrices') ->> p_coin)::numeric, 0);
+  return v;
+end;
+$$;
+
+create sequence if not exists public.minecore_deposit_ref_seq start with 100001;
+create sequence if not exists public.minecore_withdrawal_ref_seq start with 100001;
+create sequence if not exists public.minecore_contract_code_seq start with 1;
+create sequence if not exists public.minecore_tx_ref_seq start with 100001;
+create sequence if not exists public.minecore_ticket_ref_seq start with 1;
+
+-- ---------------------------------------------------------------------
+-- 1. Identity, self auth, terms
+-- ---------------------------------------------------------------------
+
+create table if not exists public.minecore_profiles (
+  id uuid primary key default gen_random_uuid(),
+  role text not null default 'customer'
+    check (role in ('customer','super_admin','finance_admin','operations_admin','support','compliance','analyst')),
+  full_name text not null,
+  email text not null unique,
+  phone text not null default '',
+  country text not null default '',
+  password_hash text,
+  admin_id uuid references public.minecore_profiles (id) on delete set null,
+  referral_code text unique,
+  status text not null default 'pending'
+    check (status in ('active','pending','suspended','restricted')),
+  kyc_status text not null default 'unverified'
+    check (kyc_status in ('unverified','pending','verified','rejected')),
+  email_verified_at timestamptz,
+  terms_version text,
+  terms_accepted_at timestamptz,
+  failed_login_attempts integer not null default 0,
+  locked_until timestamptz,
+  last_login_at timestamptz,
+  two_factor_enabled boolean not null default false,
+  notification_prefs jsonb not null default
+    '{"emailDeposits":true,"emailWithdrawals":true,"emailMining":true,"emailContract":true,"productUpdates":false}'::jsonb,
+  avatar_tone integer not null default 0,
+  admin_note text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists minecore_profiles_role_idx on public.minecore_profiles (role);
+create index if not exists minecore_profiles_admin_idx on public.minecore_profiles (admin_id);
+create index if not exists minecore_profiles_email_lower_idx on public.minecore_profiles (lower(email));
+
+drop trigger if exists minecore_profiles_updated_at on public.minecore_profiles;
+create trigger minecore_profiles_updated_at
+  before update on public.minecore_profiles
+  for each row execute function public.minecore_set_updated_at();
+
+create table if not exists public.minecore_sessions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  token_hash text not null unique,
+  remember boolean not null default false,
+  expires_at timestamptz not null,
+  revoked_at timestamptz,
+  ip text,
+  user_agent text,
+  created_at timestamptz not null default now(),
+  last_seen_at timestamptz not null default now()
+);
+
+create index if not exists minecore_sessions_user_idx on public.minecore_sessions (user_id);
+
+create table if not exists public.minecore_email_codes (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  email text not null,
+  purpose text not null check (purpose in ('signup','password_reset')),
+  code_hash text not null,
+  expires_at timestamptz not null,
+  consumed_at timestamptz,
+  attempts integer not null default 0,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists minecore_email_codes_lookup_idx
+  on public.minecore_email_codes (lower(email), purpose, created_at desc);
+
+create table if not exists public.minecore_login_events (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references public.minecore_profiles (id) on delete set null,
+  email text not null,
+  success boolean not null,
+  ip text,
+  user_agent text,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.minecore_legal_documents (
+  slug text not null,
+  version text not null,
+  title text not null,
+  effective_date date not null default current_date,
+  body text not null,
+  is_current boolean not null default true,
+  created_at timestamptz not null default now(),
+  primary key (slug, version)
+);
+
+create table if not exists public.minecore_terms_acceptances (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  document_slug text not null,
+  document_version text not null,
+  ip text,
+  user_agent text,
+  accepted_at timestamptz not null default now(),
+  unique (user_id, document_slug, document_version)
+);
+
+-- ---------------------------------------------------------------------
+-- 2. Catalogue
+-- ---------------------------------------------------------------------
+
+create table if not exists public.minecore_machines (
+  id uuid primary key default gen_random_uuid(),
+  slug text not null unique,
+  name text not null,
+  series text not null default 'MineCore Series',
+  category text not null default 'SHA-256',
+  algorithm text not null,
+  coin text not null default 'BTC',
+  supported_coins text[] not null default array['BTC'],
+  hashrate_value numeric(14,4) not null,
+  hashrate_unit text not null default 'TH/s',
+  power_w integer not null default 0,
+  efficiency numeric(12,4) not null default 0,
+  efficiency_unit text not null default 'J/TH',
+  cooling text not null default 'Air-cooled',
+  total_capacity numeric(14,4) not null check (total_capacity >= 0),
+  available_capacity numeric(14,4) not null check (available_capacity >= 0),
+  capacity_unit text not null default 'TH/s',
+  price_per_unit_day numeric(14,6) not null check (price_per_unit_day >= 0),
+  est_daily_per_unit_coin numeric(20,12) not null default 0 check (est_daily_per_unit_coin >= 0),
+  min_days integer not null default 7 check (min_days >= 1),
+  max_days integer not null default 180 check (max_days >= min_days),
+  status text not null default 'active' check (status in ('active','inactive','maintenance')),
+  featured boolean not null default false,
+  tagline text not null default '',
+  description text not null default '',
+  features text[] not null default array[]::text[],
+  art text not null default 'air',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  check (available_capacity <= total_capacity)
+);
+
+drop trigger if exists minecore_machines_updated_at on public.minecore_machines;
+create trigger minecore_machines_updated_at
+  before update on public.minecore_machines
+  for each row execute function public.minecore_set_updated_at();
+
+create table if not exists public.minecore_maintenance_windows (
+  id uuid primary key default gen_random_uuid(),
+  machine_id uuid not null references public.minecore_machines (id) on delete cascade,
+  starts_at timestamptz not null,
+  ends_at timestamptz not null,
+  reason text not null default '',
+  created_at timestamptz not null default now(),
+  check (ends_at > starts_at)
+);
+
+-- ---------------------------------------------------------------------
+-- 3. Wallets and ledger
+-- ---------------------------------------------------------------------
+
+create table if not exists public.minecore_wallets (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  coin text not null,
+  available numeric(24,8) not null default 0 check (available >= 0),
+  locked numeric(24,8) not null default 0 check (locked >= 0),
+  updated_at timestamptz not null default now(),
+  unique (user_id, coin)
+);
+
+drop trigger if exists minecore_wallets_updated_at on public.minecore_wallets;
+create trigger minecore_wallets_updated_at
+  before update on public.minecore_wallets
+  for each row execute function public.minecore_set_updated_at();
+
+create table if not exists public.minecore_ledger_entries (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  coin text not null,
+  bucket text not null check (bucket in ('available','locked')),
+  amount numeric(24,8) not null,
+  balance_after numeric(24,8) not null default 0,
+  entry_type text not null,
+  reference_type text,
+  reference_id text,
+  description text not null default '',
+  created_at timestamptz not null default now()
+);
+
+create index if not exists minecore_ledger_user_idx on public.minecore_ledger_entries (user_id, created_at desc);
+
+-- ---------------------------------------------------------------------
+-- 4. Contracts (subscriptions) and mining records
+-- ---------------------------------------------------------------------
+
+create table if not exists public.minecore_contracts (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique,
+  user_id uuid not null references public.minecore_profiles (id) on delete restrict,
+  machine_id uuid not null references public.minecore_machines (id) on delete restrict,
+  machine_name text not null,
+  coin text not null,
+  capacity numeric(14,4) not null check (capacity > 0),
+  capacity_unit text not null default 'TH/s',
+  duration_days integer not null check (duration_days > 0),
+  price_per_unit_day numeric(14,6) not null default 0,
+  total_cost numeric(18,2) not null check (total_cost >= 0),
+  service_fee numeric(18,2) not null default 0,
+  start_date timestamptz not null default now(),
+  end_date timestamptz not null,
+  status text not null default 'active'
+    check (status in ('active','pending','completed','expired','cancelled','suspended')),
+  accumulated_coin numeric(24,8) not null default 0,
+  accumulated_usd numeric(18,2) not null default 0,
+  payout_frequency text not null default 'Daily',
+  locked_remaining numeric(18,2) not null default 0 check (locked_remaining >= 0),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  check (end_date > start_date)
+);
+
+create index if not exists minecore_contracts_user_idx on public.minecore_contracts (user_id, created_at desc);
+create index if not exists minecore_contracts_status_idx on public.minecore_contracts (status, end_date);
+
+drop trigger if exists minecore_contracts_updated_at on public.minecore_contracts;
+create trigger minecore_contracts_updated_at
+  before update on public.minecore_contracts
+  for each row execute function public.minecore_set_updated_at();
+
+create table if not exists public.minecore_mining_records (
+  id uuid primary key default gen_random_uuid(),
+  contract_id uuid not null references public.minecore_contracts (id) on delete cascade,
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  day date not null,
+  coin text not null,
+  amount numeric(24,8) not null default 0,
+  usd_value numeric(18,2) not null default 0,
+  created_at timestamptz not null default now(),
+  unique (contract_id, day)
+);
+
+create index if not exists minecore_mining_user_idx on public.minecore_mining_records (user_id, day desc);
+
+-- ---------------------------------------------------------------------
+-- 5. Deposits and withdrawals
+-- ---------------------------------------------------------------------
+
+create table if not exists public.minecore_deposits (
+  id uuid primary key default gen_random_uuid(),
+  ref text not null unique,
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  admin_id uuid references public.minecore_profiles (id) on delete set null,
+  method text not null check (method in ('crypto','bank')),
+  asset text not null,
+  network_id text,
+  network text,
+  amount numeric(24,8) not null check (amount > 0),
+  usd_value numeric(18,2) not null default 0,
+  status text not null default 'pending'
+    check (status in ('pending','processing','confirmed','failed','rejected')),
+  address text,
+  tx_hash text,
+  confirmations integer not null default 0,
+  required_confirmations integer not null default 0,
+  bank_name text,
+  bank_reference text,
+  proof_name text,
+  rejection_reason text,
+  created_at timestamptz not null default now(),
+  reviewed_at timestamptz,
+  reviewed_by uuid references public.minecore_profiles (id) on delete set null
+);
+
+create index if not exists minecore_deposits_user_idx on public.minecore_deposits (user_id, created_at desc);
+create index if not exists minecore_deposits_status_idx on public.minecore_deposits (status);
+
+create table if not exists public.minecore_withdrawals (
+  id uuid primary key default gen_random_uuid(),
+  ref text not null unique,
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  admin_id uuid references public.minecore_profiles (id) on delete set null,
+  method text not null check (method in ('crypto','bank')),
+  asset text not null,
+  network text,
+  amount numeric(24,8) not null check (amount > 0),
+  fee numeric(24,8) not null default 0,
+  net_amount numeric(24,8) generated always as (amount - fee) stored,
+  usd_value numeric(18,2) not null default 0,
+  destination text not null,
+  status text not null default 'pending'
+    check (status in ('pending','verification_required','processing','completed','rejected')),
+  two_factor_verified boolean not null default false,
+  payout_ref text,
+  rejection_reason text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  reviewed_by uuid references public.minecore_profiles (id) on delete set null
+);
+
+create index if not exists minecore_withdrawals_user_idx on public.minecore_withdrawals (user_id, created_at desc);
+create index if not exists minecore_withdrawals_status_idx on public.minecore_withdrawals (status);
+
+drop trigger if exists minecore_withdrawals_updated_at on public.minecore_withdrawals;
+create trigger minecore_withdrawals_updated_at
+  before update on public.minecore_withdrawals
+  for each row execute function public.minecore_set_updated_at();
+
+create table if not exists public.minecore_payout_methods (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  kind text not null check (kind in ('bank','crypto')),
+  coin text,
+  network text,
+  address text,
+  label text,
+  bank_name text,
+  account_name text,
+  account_number text,
+  routing_number text,
+  country text,
+  currency text,
+  is_default boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.minecore_transactions (
+  id uuid primary key default gen_random_uuid(),
+  ref text not null unique,
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  type text not null
+    check (type in ('deposit','withdrawal','mining_reward','rental','refund','fee','adjustment')),
+  coin text not null default 'USD',
+  amount numeric(24,8) not null default 0,
+  usd_value numeric(18,2) not null default 0,
+  status text not null default 'completed'
+    check (status in ('completed','pending','processing','failed','rejected')),
+  description text not null default '',
+  related_ref text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists minecore_transactions_user_idx on public.minecore_transactions (user_id, created_at desc);
+
+-- ---------------------------------------------------------------------
+-- 6. Communications, governance, audit
+-- ---------------------------------------------------------------------
+
+create table if not exists public.minecore_notifications (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references public.minecore_profiles (id) on delete cascade,
+  audience text not null default 'customer' check (audience in ('customer','admin')),
+  title text not null,
+  body text not null,
+  type text not null default 'system'
+    check (type in ('deposit','withdrawal','mining','contract','security','announcement','system')),
+  read boolean not null default false,
+  href text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists minecore_notifications_user_idx on public.minecore_notifications (user_id, created_at desc);
+
+create table if not exists public.minecore_support_tickets (
+  id uuid primary key default gen_random_uuid(),
+  ref text not null unique,
+  user_id uuid not null references public.minecore_profiles (id) on delete cascade,
+  subject text not null,
+  category text not null default 'General',
+  priority text not null default 'medium' check (priority in ('low','medium','high','urgent')),
+  status text not null default 'open' check (status in ('open','pending','resolved','closed')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists minecore_support_tickets_updated_at on public.minecore_support_tickets;
+create trigger minecore_support_tickets_updated_at
+  before update on public.minecore_support_tickets
+  for each row execute function public.minecore_set_updated_at();
+
+create table if not exists public.minecore_ticket_messages (
+  id uuid primary key default gen_random_uuid(),
+  ticket_id uuid not null references public.minecore_support_tickets (id) on delete cascade,
+  author_id uuid references public.minecore_profiles (id) on delete set null,
+  author_type text not null check (author_type in ('customer','admin','system')),
+  author_name text not null,
+  body text not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.minecore_contact_messages (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  email text not null,
+  topic text not null default 'general',
+  message text not null,
+  status text not null default 'new' check (status in ('new','read','replied','archived')),
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.minecore_permissions (
+  key text primary key,
+  group_name text not null,
+  label text not null,
+  description text not null default '',
+  risk text
+);
+
+create table if not exists public.minecore_role_permissions (
+  role text not null
+    check (role in ('super_admin','finance_admin','operations_admin','support','compliance','analyst')),
+  permission_key text not null references public.minecore_permissions (key) on delete cascade,
+  primary key (role, permission_key)
+);
+
+create table if not exists public.minecore_system_settings (
+  key text primary key,
+  value jsonb not null,
+  is_public boolean not null default false,
+  updated_at timestamptz not null default now(),
+  updated_by uuid references public.minecore_profiles (id) on delete set null
+);
+
+drop trigger if exists minecore_system_settings_updated_at on public.minecore_system_settings;
+create trigger minecore_system_settings_updated_at
+  before update on public.minecore_system_settings
+  for each row execute function public.minecore_set_updated_at();
+
+create table if not exists public.minecore_activity_events (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references public.minecore_profiles (id) on delete set null,
+  actor_name text not null,
+  actor_type text not null default 'customer' check (actor_type in ('customer','admin','system')),
+  category text not null default 'system',
+  action text not null,
+  description text not null default '',
+  related_ref text,
+  result text not null default 'success' check (result in ('success','failed','blocked')),
+  ip text,
+  user_agent text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists minecore_activity_user_idx on public.minecore_activity_events (user_id, created_at desc);
+
+create table if not exists public.minecore_security_events (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references public.minecore_profiles (id) on delete set null,
+  event text not null,
+  severity text not null default 'info' check (severity in ('info','warning','critical')),
+  detail text,
+  ip text,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.minecore_audit_logs (
+  id uuid primary key default gen_random_uuid(),
+  seq bigserial,
+  admin_id uuid references public.minecore_profiles (id) on delete set null,
+  admin_name text not null default '',
+  admin_role text not null default '',
+  action text not null,
+  target_type text not null default '',
+  target_id text not null default '',
+  target_label text not null default '',
+  summary text not null default '',
+  before_state text,
+  after_state text,
+  ip text,
+  created_at timestamptz not null default now()
+);
+
+-- ---------------------------------------------------------------------
+-- 7. Internal wallet primitives
+-- ---------------------------------------------------------------------
+
+create or replace function public.minecore_ensure_wallet(p_user_id uuid, p_coin text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.minecore_wallets (user_id, coin, available, locked)
+  values (p_user_id, p_coin, 0, 0)
+  on conflict (user_id, coin) do nothing;
+end;
+$$;
+
+create or replace function public.minecore_wallet_credit(
+  p_user_id uuid,
+  p_coin text,
+  p_amount numeric,
+  p_entry_type text,
+  p_reference_type text,
+  p_reference_id text,
+  p_description text
+)
+returns numeric
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_balance numeric(24,8);
+begin
+  if p_amount <= 0 then
+    raise exception 'CREDIT_AMOUNT_INVALID';
+  end if;
+  perform public.minecore_ensure_wallet(p_user_id, p_coin);
+  update public.minecore_wallets
+     set available = available + p_amount
+   where user_id = p_user_id and coin = p_coin
+   returning available into v_balance;
+  insert into public.minecore_ledger_entries
+    (user_id, coin, bucket, amount, balance_after, entry_type, reference_type, reference_id, description)
+  values
+    (p_user_id, p_coin, 'available', p_amount, v_balance, p_entry_type, p_reference_type, p_reference_id, p_description);
+  return v_balance;
+end;
+$$;
+
+-- Hold funds: moves amount from available to locked (rental reservation or withdrawal hold).
+create or replace function public.minecore_wallet_hold(
+  p_user_id uuid,
+  p_coin text,
+  p_amount numeric,
+  p_entry_type text,
+  p_reference_type text,
+  p_reference_id text,
+  p_description text
+)
+returns numeric
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_avail numeric(24,8);
+  v_locked numeric(24,8);
+begin
+  if p_amount <= 0 then
+    raise exception 'HOLD_AMOUNT_INVALID';
+  end if;
+  perform public.minecore_ensure_wallet(p_user_id, p_coin);
+  select available, locked into v_avail, v_locked
+    from public.minecore_wallets
+   where user_id = p_user_id and coin = p_coin
+   for update;
+  if v_avail < p_amount then
+    raise exception 'INSUFFICIENT_FUNDS';
+  end if;
+  update public.minecore_wallets
+     set available = v_avail - p_amount,
+         locked = v_locked + p_amount
+   where user_id = p_user_id and coin = p_coin
+   returning available, locked into v_avail, v_locked;
+  insert into public.minecore_ledger_entries
+    (user_id, coin, bucket, amount, balance_after, entry_type, reference_type, reference_id, description)
+  values
+    (p_user_id, p_coin, 'available', -p_amount, v_avail, p_entry_type, p_reference_type, p_reference_id, p_description),
+    (p_user_id, p_coin, 'locked', p_amount, v_locked, p_entry_type, p_reference_type, p_reference_id, p_description);
+  return v_avail;
+end;
+$$;
+
+-- Release a hold back to available (e.g. rejected withdrawal).
+create or replace function public.minecore_wallet_release(
+  p_user_id uuid,
+  p_coin text,
+  p_amount numeric,
+  p_entry_type text,
+  p_reference_type text,
+  p_reference_id text,
+  p_description text
+)
+returns numeric
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_avail numeric(24,8);
+  v_locked numeric(24,8);
+begin
+  if p_amount <= 0 then
+    raise exception 'RELEASE_AMOUNT_INVALID';
+  end if;
+  perform public.minecore_ensure_wallet(p_user_id, p_coin);
+  select available, locked into v_avail, v_locked
+    from public.minecore_wallets
+   where user_id = p_user_id and coin = p_coin
+   for update;
+  v_locked := greatest(0, v_locked - p_amount);
+  v_avail := v_avail + p_amount;
+  update public.minecore_wallets
+     set available = v_avail, locked = v_locked
+   where user_id = p_user_id and coin = p_coin;
+  insert into public.minecore_ledger_entries
+    (user_id, coin, bucket, amount, balance_after, entry_type, reference_type, reference_id, description)
+  values
+    (p_user_id, p_coin, 'available', p_amount, v_avail, p_entry_type, p_reference_type, p_reference_id, p_description),
+    (p_user_id, p_coin, 'locked', -p_amount, v_locked, p_entry_type, p_reference_type, p_reference_id, p_description);
+  return v_avail;
+end;
+$$;
+
+-- Settle (consume) a hold: removes amount from locked without crediting available.
+create or replace function public.minecore_wallet_settle(
+  p_user_id uuid,
+  p_coin text,
+  p_amount numeric,
+  p_entry_type text,
+  p_reference_type text,
+  p_reference_id text,
+  p_description text
+)
+returns numeric
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_locked numeric(24,8);
+begin
+  if p_amount <= 0 then
+    raise exception 'SETTLE_AMOUNT_INVALID';
+  end if;
+  perform public.minecore_ensure_wallet(p_user_id, p_coin);
+  select locked into v_locked
+    from public.minecore_wallets
+   where user_id = p_user_id and coin = p_coin
+   for update;
+  v_locked := greatest(0, v_locked - p_amount);
+  update public.minecore_wallets
+     set locked = v_locked
+   where user_id = p_user_id and coin = p_coin;
+  insert into public.minecore_ledger_entries
+    (user_id, coin, bucket, amount, balance_after, entry_type, reference_type, reference_id, description)
+  values
+    (p_user_id, p_coin, 'locked', -p_amount, v_locked, p_entry_type, p_reference_type, p_reference_id, p_description);
+  return v_locked;
+end;
+$$;
+
+create or replace function public.minecore_debit_available(
+  p_user_id uuid,
+  p_coin text,
+  p_amount numeric,
+  p_entry_type text,
+  p_reference_type text,
+  p_reference_id text,
+  p_description text
+)
+returns numeric
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_avail numeric(24,8);
+begin
+  if p_amount <= 0 then
+    raise exception 'DEBIT_AMOUNT_INVALID';
+  end if;
+  perform public.minecore_ensure_wallet(p_user_id, p_coin);
+  select available into v_avail
+    from public.minecore_wallets
+   where user_id = p_user_id and coin = p_coin
+   for update;
+  if v_avail < p_amount then
+    raise exception 'INSUFFICIENT_FUNDS';
+  end if;
+  v_avail := v_avail - p_amount;
+  update public.minecore_wallets set available = v_avail
+   where user_id = p_user_id and coin = p_coin;
+  insert into public.minecore_ledger_entries
+    (user_id, coin, bucket, amount, balance_after, entry_type, reference_type, reference_id, description)
+  values
+    (p_user_id, p_coin, 'available', -p_amount, v_avail, p_entry_type, p_reference_type, p_reference_id, p_description);
+  return v_avail;
+end;
+$$;
+
+-- ---------------------------------------------------------------------
+-- 8. Self-auth functions (no Supabase Auth)
+-- ---------------------------------------------------------------------
+
+create or replace function public.minecore_auth_get_user(p_email text)
+returns setof public.minecore_profiles
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select * from public.minecore_profiles where lower(email) = lower(p_email) limit 1;
+$$;
+
+create or replace function public.minecore_auth_get_user_by_referral(p_code text)
+returns setof public.minecore_profiles
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select * from public.minecore_profiles
+   where upper(referral_code) = upper(p_code)
+     and role <> 'customer'
+     and status = 'active'
+   limit 1;
+$$;
+
+create or replace function public.minecore_auth_get_admin_by_id(p_id uuid)
+returns setof public.minecore_profiles
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select * from public.minecore_profiles where id = p_id limit 1;
+$$;
+
+create or replace function public.minecore_auth_record_terms(
+  p_user_id uuid,
+  p_document_slug text,
+  p_document_version text,
+  p_ip text default null,
+  p_user_agent text default null
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.minecore_terms_acceptances
+    (user_id, document_slug, document_version, ip, user_agent)
+  values (p_user_id, p_document_slug, p_document_version, p_ip, p_user_agent)
+  on conflict (user_id, document_slug, document_version) do nothing;
+
+  if p_document_slug = 'terms' then
+    update public.minecore_profiles
+       set terms_version = p_document_version,
+           terms_accepted_at = coalesce(terms_accepted_at, now())
+     where id = p_user_id;
+  end if;
+end;
+$$;
+
+create or replace function public.minecore_auth_register_customer(
+  p_full_name text,
+  p_email text,
+  p_phone text,
+  p_country text,
+  p_admin_id uuid,
+  p_password_hash text,
+  p_terms_version text,
+  p_ip text default null,
+  p_user_agent text default null
+)
+returns setof public.minecore_profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_admin public.minecore_profiles%rowtype;
+  v_profile public.minecore_profiles%rowtype;
+  v_coin text;
+  v_tone integer;
+begin
+  if p_email is null or length(trim(p_email)) < 5 then
+    raise exception 'EMAIL_INVALID';
+  end if;
+  if p_password_hash is null or length(p_password_hash) < 20 then
+    raise exception 'PASSWORD_REQUIRED';
+  end if;
+  if exists (select 1 from public.minecore_profiles where lower(email) = lower(p_email)) then
+    raise exception 'EMAIL_TAKEN';
+  end if;
+
+  select * into v_admin from public.minecore_profiles
+   where id = p_admin_id and role <> 'customer' and status = 'active';
+  if not found then
+    raise exception 'REFERRAL_INVALID';
+  end if;
+
+  select count(*)::integer % 7 into v_tone from public.minecore_profiles;
+
+  insert into public.minecore_profiles
+    (role, full_name, email, phone, country, admin_id, status, kyc_status,
+     password_hash, terms_version, terms_accepted_at, avatar_tone)
+  values
+    ('customer', p_full_name, lower(p_email), coalesce(p_phone, ''), coalesce(p_country, ''),
+     v_admin.id, 'pending', 'unverified', p_password_hash, p_terms_version, now(), v_tone)
+  returning * into v_profile;
+
+  foreach v_coin in array array['USD','USDT','USDC','BTC','ETH','LTC','KAS','ETC','BNB','DOGE'] loop
+    insert into public.minecore_wallets (user_id, coin) values (v_profile.id, v_coin)
+    on conflict (user_id, coin) do nothing;
+  end loop;
+
+  insert into public.minecore_terms_acceptances
+    (user_id, document_slug, document_version, ip, user_agent)
+  values (v_profile.id, 'terms', p_terms_version, p_ip, p_user_agent)
+  on conflict do nothing;
+
+  insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+  values (v_profile.id, 'customer', 'Welcome to MineCore',
+          'Verify your email address to activate your account and start exploring mining contracts.',
+          'announcement', '/verify-email');
+
+  insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+  values (v_admin.id, 'admin', 'New customer registered under your referral link',
+          p_full_name || ' signed up using referral code ' || coalesce(v_admin.referral_code, '') || '. They appear in your book after email verification.',
+          'system', '/admin/customers');
+
+  insert into public.minecore_activity_events
+    (user_id, actor_name, actor_type, category, action, description, related_ref)
+  values
+    (v_profile.id, p_full_name, 'customer', 'account', 'Account registration',
+     'Customer registered under referral code ' || coalesce(v_admin.referral_code, '') || ' (' || v_admin.full_name || ').',
+     v_admin.referral_code);
+
+  return next v_profile;
+end;
+$$;
+
+create or replace function public.minecore_auth_issue_code(
+  p_user_id uuid,
+  p_email text,
+  p_purpose text,
+  p_code_hash text,
+  p_ttl_minutes integer default 10
+)
+returns timestamptz
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_expires timestamptz;
+begin
+  if p_purpose not in ('signup','password_reset') then
+    raise exception 'CODE_PURPOSE_INVALID';
+  end if;
+  update public.minecore_email_codes
+     set consumed_at = now()
+   where lower(email) = lower(p_email) and purpose = p_purpose and consumed_at is null;
+  v_expires := now() + make_interval(mins => greatest(1, coalesce(p_ttl_minutes, 10)));
+  insert into public.minecore_email_codes (user_id, email, purpose, code_hash, expires_at)
+  values (p_user_id, lower(p_email), p_purpose, p_code_hash, v_expires);
+  return v_expires;
+end;
+$$;
+
+-- Returns (ok, user_id, message). A signup code also activates the account.
+create or replace function public.minecore_auth_consume_code(
+  p_email text,
+  p_purpose text,
+  p_code_hash text
+)
+returns table (ok boolean, user_id uuid, message text)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_code public.minecore_email_codes%rowtype;
+  v_profile public.minecore_profiles%rowtype;
+  v_admin public.minecore_profiles%rowtype;
+begin
+  select * into v_code
+    from public.minecore_email_codes
+   where lower(email) = lower(p_email) and purpose = p_purpose and consumed_at is null
+   order by created_at desc
+   limit 1
+   for update;
+
+  if not found then
+    return query select false, null::uuid, 'INVALID_CODE';
+    return;
+  end if;
+
+  if v_code.expires_at < now() then
+    update public.minecore_email_codes set consumed_at = now() where id = v_code.id;
+    return query select false, null::uuid, 'CODE_EXPIRED';
+    return;
+  end if;
+
+  if v_code.attempts >= 5 then
+    update public.minecore_email_codes set consumed_at = now() where id = v_code.id;
+    return query select false, null::uuid, 'TOO_MANY_ATTEMPTS';
+    return;
+  end if;
+
+  if v_code.code_hash <> p_code_hash then
+    update public.minecore_email_codes set attempts = attempts + 1 where id = v_code.id;
+    return query select false, v_code.user_id, 'INVALID_CODE';
+    return;
+  end if;
+
+  update public.minecore_email_codes set consumed_at = now() where id = v_code.id;
+
+  if p_purpose = 'signup' then
+    update public.minecore_profiles
+       set status = 'active', email_verified_at = coalesce(email_verified_at, now())
+     where id = v_code.user_id and status = 'pending'
+     returning * into v_profile;
+
+    if found then
+      insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+      values (v_profile.id, 'customer', 'Account verified',
+              'Your email is verified and your account is active. Explore the mining marketplace to start your first contract.',
+              'system', '/dashboard/machines');
+
+      insert into public.minecore_activity_events
+        (user_id, actor_name, actor_type, category, action, description, related_ref)
+      values
+        (v_profile.id, v_profile.full_name, 'customer', 'account', 'Account verified',
+         'Email address verified with OTP. Account activated.', v_profile.admin_id::text);
+
+      if v_profile.admin_id is not null then
+        select * into v_admin from public.minecore_profiles where id = v_profile.admin_id;
+        if found then
+          insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+          values (v_admin.id, 'admin', 'Customer verified email',
+                  v_profile.full_name || ' is now active in your referral book.',
+                  'system', '/admin/customers/' || v_profile.id::text);
+          insert into public.minecore_activity_events
+            (user_id, actor_name, actor_type, category, action, description, related_ref)
+          values
+            (v_profile.id, v_profile.full_name, 'system', 'account', 'Referral customer activated',
+             v_profile.full_name || ' verified their email and joined your book.', v_admin.referral_code);
+        end if;
+      end if;
+    end if;
+  end if;
+
+  return query select true, v_code.user_id, 'OK';
+end;
+$$;
+
+create or replace function public.minecore_auth_set_password(p_user_id uuid, p_password_hash text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.minecore_profiles
+     set password_hash = p_password_hash,
+         failed_login_attempts = 0,
+         locked_until = null
+   where id = p_user_id;
+  update public.minecore_sessions
+     set revoked_at = now()
+   where user_id = p_user_id and revoked_at is null;
+end;
+$$;
+
+create or replace function public.minecore_auth_login_failed(
+  p_user_id uuid,
+  p_email text,
+  p_max_attempts integer default 5,
+  p_lock_minutes integer default 15,
+  p_ip text default null,
+  p_user_agent text default null
+)
+returns timestamptz
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_attempts integer;
+  v_locked timestamptz;
+begin
+  update public.minecore_profiles
+     set failed_login_attempts = failed_login_attempts + 1
+   where id = p_user_id
+   returning failed_login_attempts into v_attempts;
+
+  if v_attempts >= greatest(1, coalesce(p_max_attempts, 5)) then
+    v_locked := now() + make_interval(mins => greatest(1, coalesce(p_lock_minutes, 15)));
+    update public.minecore_profiles
+       set failed_login_attempts = 0, locked_until = v_locked
+     where id = p_user_id;
+  end if;
+
+  insert into public.minecore_login_events (user_id, email, success, ip, user_agent)
+  values (p_user_id, lower(p_email), false, p_ip, p_user_agent);
+
+  select locked_until into v_locked from public.minecore_profiles where id = p_user_id;
+  return v_locked;
+end;
+$$;
+
+create or replace function public.minecore_auth_login_success(
+  p_user_id uuid,
+  p_email text,
+  p_ip text default null,
+  p_user_agent text default null
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.minecore_profiles
+     set failed_login_attempts = 0,
+         locked_until = null,
+         last_login_at = now()
+   where id = p_user_id;
+  insert into public.minecore_login_events (user_id, email, success, ip, user_agent)
+  values (p_user_id, lower(p_email), true, p_ip, p_user_agent);
+end;
+$$;
+
+create or replace function public.minecore_auth_create_session(
+  p_user_id uuid,
+  p_token_hash text,
+  p_remember boolean,
+  p_expires_at timestamptz,
+  p_ip text default null,
+  p_user_agent text default null
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_id uuid;
+begin
+  insert into public.minecore_sessions
+    (user_id, token_hash, remember, expires_at, ip, user_agent)
+  values
+    (p_user_id, p_token_hash, coalesce(p_remember, false), p_expires_at, p_ip, p_user_agent)
+  returning id into v_id;
+  return v_id;
+end;
+$$;
+
+create or replace function public.minecore_auth_get_session(p_token_hash text)
+returns setof public.minecore_profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_user_id uuid;
+begin
+  select user_id into v_user_id
+    from public.minecore_sessions
+   where token_hash = p_token_hash
+     and revoked_at is null
+     and expires_at > now()
+   limit 1;
+
+  if v_user_id is null then
+    return;
+  end if;
+
+  update public.minecore_sessions
+     set last_seen_at = now()
+   where token_hash = p_token_hash;
+
+  return query
+    select * from public.minecore_profiles p
+     where p.id = v_user_id
+       and p.status <> 'suspended'
+       and (p.role = 'customer' or p.status = 'active')
+     limit 1;
+end;
+$$;
+
+create or replace function public.minecore_auth_revoke_session(p_token_hash text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.minecore_sessions set revoked_at = now()
+   where token_hash = p_token_hash and revoked_at is null;
+end;
+$$;
+
+create or replace function public.minecore_auth_revoke_all_sessions(p_user_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.minecore_sessions set revoked_at = now()
+   where user_id = p_user_id and revoked_at is null;
+end;
+$$;
+
+-- ---------------------------------------------------------------------
+-- 9. Deposit workflow
+-- ---------------------------------------------------------------------
+
+create or replace function public.minecore_create_deposit(
+  p_user_id uuid,
+  p_method text,
+  p_asset text,
+  p_network_id text default null,
+  p_network_name text default null,
+  p_amount numeric default 0,
+  p_address text default null,
+  p_required_confirmations integer default 0,
+  p_bank_name text default null,
+  p_bank_reference text default null,
+  p_proof_name text default null
+)
+returns public.minecore_deposits
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_profile public.minecore_profiles%rowtype;
+  v_deposit public.minecore_deposits%rowtype;
+  v_ref text;
+  v_usd numeric(18,2);
+  v_min numeric;
+  v_dep jsonb := public.minecore_setting('deposit');
+  v_asset text := upper(coalesce(p_asset, 'USDT'));
+begin
+  select * into v_profile from public.minecore_profiles where id = p_user_id;
+  if not found or v_profile.role <> 'customer' then
+    raise exception 'CUSTOMER_NOT_FOUND';
+  end if;
+  if v_profile.status <> 'active' then
+    raise exception 'ACCOUNT_NOT_ACTIVE';
+  end if;
+  if p_amount is null or p_amount <= 0 then
+    raise exception 'AMOUNT_INVALID';
+  end if;
+  if p_method not in ('crypto','bank') then
+    raise exception 'METHOD_INVALID';
+  end if;
+
+  if p_method = 'crypto' then
+    if coalesce((v_dep ->> 'cryptoEnabled')::boolean, false) = false then
+      raise exception 'CRYPTO_DEPOSITS_DISABLED';
+    end if;
+    v_min := coalesce((v_dep ->> 'minCryptoUsd')::numeric, 0);
+    v_usd := round(p_amount * public.minecore_coin_price(v_asset), 2);
+  else
+    if coalesce((v_dep ->> 'bankEnabled')::boolean, false) = false then
+      raise exception 'BANK_DEPOSITS_DISABLED';
+    end if;
+    v_min := coalesce((v_dep ->> 'minBankUsd')::numeric, 0);
+    v_asset := 'USD';
+    v_usd := round(p_amount, 2);
+  end if;
+
+  if v_usd < v_min then
+    raise exception 'BELOW_MINIMUM_DEPOSIT';
+  end if;
+
+  v_ref := 'DEP-' || lpad(nextval('public.minecore_deposit_ref_seq')::text, 6, '0');
+
+  insert into public.minecore_deposits
+    (ref, user_id, admin_id, method, asset, network_id, network, amount, usd_value, status,
+     address, required_confirmations, bank_name, bank_reference, proof_name)
+  values
+    (v_ref, v_profile.id, v_profile.admin_id, p_method, v_asset, p_network_id, p_network_name, p_amount, v_usd, 'pending',
+     p_address, greatest(0, coalesce(p_required_confirmations, 0)),
+     case when p_method = 'bank' then p_bank_name else null end,
+     case when p_method = 'bank' then p_bank_reference else null end,
+     case when p_method = 'bank' then p_proof_name else null end)
+  returning * into v_deposit;
+
+  insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+  values (v_profile.id, 'customer', 'Deposit request submitted',
+          case when p_method = 'crypto'
+            then p_amount::text || ' ' || v_asset
+            else '$' || to_char(p_amount, 'FM999999990.00')
+          end || ' is pending confirmation. Reference ' || v_ref || '.',
+          'deposit', '/dashboard/deposit');
+
+  if v_profile.admin_id is not null then
+    insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+    values (v_profile.admin_id, 'admin', 'New deposit awaiting verification',
+            v_profile.full_name || ' submitted a ' || p_method || ' deposit (' || v_ref || ').',
+            'deposit', '/admin/deposits');
+  end if;
+
+  insert into public.minecore_activity_events
+    (user_id, actor_name, actor_type, category, action, description, related_ref)
+  values
+    (v_profile.id, v_profile.full_name, 'customer', 'deposit', 'Deposit initiated',
+     p_method || ' deposit of ' || p_amount::text || ' ' || v_asset || ' submitted (' || v_ref || ').', v_ref);
+
+  return v_deposit;
+end;
+$$;
+
+-- p_action: 'processing' | 'confirm' | 'reject'
+create or replace function public.minecore_review_deposit(
+  p_deposit_id uuid,
+  p_admin_id uuid,
+  p_action text,
+  p_reason text default null
+)
+returns public.minecore_deposits
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_dep public.minecore_deposits%rowtype;
+  v_admin public.minecore_profiles%rowtype;
+  v_before text;
+  v_tx_ref text;
+begin
+  select * into v_dep from public.minecore_deposits where id = p_deposit_id for update;
+  if not found then
+    raise exception 'DEPOSIT_NOT_FOUND';
+  end if;
+  select * into v_admin from public.minecore_profiles where id = p_admin_id;
+  if not found then
+    raise exception 'ADMIN_NOT_FOUND';
+  end if;
+  if p_action not in ('processing','confirm','reject') then
+    raise exception 'ACTION_INVALID';
+  end if;
+  if v_dep.status not in ('pending','processing') then
+    raise exception 'DEPOSIT_FINAL';
+  end if;
+  if p_action = 'reject' and coalesce(trim(p_reason), '') = '' then
+    raise exception 'REASON_REQUIRED';
+  end if;
+
+  v_before := v_dep.status;
+
+  if p_action = 'processing' then
+    update public.minecore_deposits
+       set status = 'processing', reviewed_at = now(), reviewed_by = p_admin_id
+     where id = v_dep.id
+     returning * into v_dep;
+  elsif p_action = 'confirm' then
+    update public.minecore_deposits
+       set status = 'confirmed',
+           confirmations = required_confirmations,
+           reviewed_at = now(),
+           reviewed_by = p_admin_id
+     where id = v_dep.id
+     returning * into v_dep;
+
+    perform public.minecore_wallet_credit(
+      v_dep.user_id, v_dep.asset, v_dep.amount, 'deposit', 'deposit', v_dep.ref,
+      case when v_dep.method = 'crypto'
+        then coalesce(v_dep.network, v_dep.asset) || ' deposit confirmed'
+        else 'Bank transfer deposit confirmed'
+      end
+    );
+
+    v_tx_ref := 'TX-D' || lpad(nextval('public.minecore_tx_ref_seq')::text, 6, '0');
+    insert into public.minecore_transactions
+      (ref, user_id, type, coin, amount, usd_value, status, description, related_ref)
+    values
+      (v_tx_ref, v_dep.user_id, 'deposit', v_dep.asset, v_dep.amount, v_dep.usd_value, 'completed',
+       case when v_dep.method = 'crypto'
+         then coalesce(v_dep.network, v_dep.asset) || ' deposit confirmed'
+         else 'Bank transfer deposit confirmed'
+       end,
+       v_dep.ref);
+
+    insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+    values (v_dep.user_id, 'customer', 'Deposit confirmed',
+            v_dep.amount::text || ' ' || v_dep.asset || ' has been credited to your wallet. Reference ' || v_dep.ref || '.',
+            'deposit', '/dashboard/wallet');
+  else
+    update public.minecore_deposits
+       set status = 'rejected', rejection_reason = p_reason, reviewed_at = now(), reviewed_by = p_admin_id
+     where id = v_dep.id
+     returning * into v_dep;
+
+    insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+    values (v_dep.user_id, 'customer', 'Deposit could not be verified',
+            'Deposit ' || v_dep.ref || ' was rejected. Reason: ' || p_reason || '. Contact support if you believe this is a mistake.',
+            'deposit', '/dashboard/deposit');
+  end if;
+
+  insert into public.minecore_audit_logs
+    (admin_id, admin_name, admin_role, action, target_type, target_id, target_label, summary, before_state, after_state)
+  values
+    (v_admin.id, v_admin.full_name, v_admin.role, 'deposit.' || p_action, 'deposit', v_dep.id::text,
+     v_dep.ref || ' · ' || v_dep.amount::text || ' ' || v_dep.asset,
+     'Deposit ' || v_dep.ref || ' moved to ' || v_dep.status || coalesce(' (' || p_reason || ')', ''),
+     v_before, v_dep.status);
+
+  insert into public.minecore_activity_events
+    (user_id, actor_name, actor_type, category, action, description, related_ref)
+  values
+    (v_admin.id, v_admin.full_name, 'admin', 'admin', 'deposit.' || p_action,
+     'Deposit ' || v_dep.ref || ' moved to ' || v_dep.status, v_dep.ref);
+
+  return v_dep;
+end;
+$$;
+
+-- ---------------------------------------------------------------------
+-- 10. Withdrawal workflow
+-- ---------------------------------------------------------------------
+
+create or replace function public.minecore_request_withdrawal(
+  p_user_id uuid,
+  p_method text,
+  p_asset text,
+  p_network_id text default null,
+  p_network_name text default null,
+  p_destination text default null,
+  p_amount numeric default 0,
+  p_two_factor_verified boolean default false
+)
+returns public.minecore_withdrawals
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_profile public.minecore_profiles%rowtype;
+  v_withdrawal public.minecore_withdrawals%rowtype;
+  v_withdraw jsonb := public.minecore_setting('withdraw');
+  v_ref text;
+  v_asset text := upper(coalesce(p_asset, 'USDT'));
+  v_fee numeric(24,8);
+  v_usd numeric(18,2);
+  v_min numeric := coalesce((v_withdraw ->> 'minUsd')::numeric, 0);
+  v_avail numeric(24,8);
+  v_tx_ref text;
+begin
+  select * into v_profile from public.minecore_profiles where id = p_user_id;
+  if not found or v_profile.role <> 'customer' then
+    raise exception 'CUSTOMER_NOT_FOUND';
+  end if;
+  if v_profile.status <> 'active' then
+    raise exception 'ACCOUNT_NOT_ACTIVE';
+  end if;
+  if v_profile.kyc_status <> 'verified' then
+    raise exception 'KYC_REQUIRED';
+  end if;
+  if p_amount is null or p_amount <= 0 then
+    raise exception 'AMOUNT_INVALID';
+  end if;
+  if p_method not in ('crypto','bank') then
+    raise exception 'METHOD_INVALID';
+  end if;
+  if coalesce(trim(p_destination), '') = '' then
+    raise exception 'DESTINATION_REQUIRED';
+  end if;
+
+  if p_method = 'crypto' then
+    v_fee := round(p_amount * (coalesce((v_withdraw ->> 'cryptoFeePct')::numeric, 0) / 100), 8);
+    v_usd := round(p_amount * public.minecore_coin_price(v_asset), 2);
+  else
+    v_asset := 'USD';
+    v_fee := coalesce((v_withdraw ->> 'bankFeeFlat')::numeric, 0);
+    v_usd := round(p_amount, 2);
+  end if;
+
+  if v_usd < v_min then
+    raise exception 'BELOW_MINIMUM_WITHDRAWAL';
+  end if;
+  if p_amount - v_fee <= 0 then
+    raise exception 'AMOUNT_BELOW_FEE';
+  end if;
+
+  -- Hold the full amount in the locked bucket.
+  v_avail := public.minecore_wallet_hold(
+    v_profile.id, v_asset, p_amount, 'withdrawal', 'withdrawal', 'pending', 'Withdrawal request hold'
+  );
+
+  v_ref := 'WDR-' || lpad(nextval('public.minecore_withdrawal_ref_seq')::text, 6, '0');
+
+  insert into public.minecore_withdrawals
+    (ref, user_id, admin_id, method, asset, network, amount, fee, usd_value, destination, status, two_factor_verified)
+  values
+    (v_ref, v_profile.id, v_profile.admin_id, p_method, v_asset, p_network_name, p_amount, v_fee, v_usd,
+     p_destination, 'pending', coalesce(p_two_factor_verified, false))
+  returning * into v_withdrawal;
+
+  update public.minecore_ledger_entries
+     set reference_id = v_ref
+   where user_id = v_profile.id and reference_type = 'withdrawal'
+     and reference_id = 'pending' and entry_type = 'withdrawal';
+
+  v_tx_ref := 'TX-W' || lpad(nextval('public.minecore_tx_ref_seq')::text, 6, '0');
+  insert into public.minecore_transactions
+    (ref, user_id, type, coin, amount, usd_value, status, description, related_ref)
+  values
+    (v_tx_ref, v_profile.id, 'withdrawal', v_asset, p_amount, v_usd, 'pending',
+     case when p_method = 'crypto' then 'Crypto withdrawal' else 'Bank withdrawal' end || ' to ' || p_destination,
+     v_ref);
+
+  insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+  values (v_profile.id, 'customer', 'Withdrawal request received',
+          p_amount::text || ' ' || v_asset || ' is now pending review. You will be notified when the status changes. Reference ' || v_ref || '.',
+          'withdrawal', '/dashboard/withdraw');
+
+  if v_profile.admin_id is not null then
+    insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+    values (v_profile.admin_id, 'admin', 'Withdrawal requested in your book',
+            v_profile.full_name || ' requested ' || p_amount::text || ' ' || v_asset || ' (' || v_ref || ').',
+            'withdrawal', '/admin/withdrawals');
+  end if;
+
+  insert into public.minecore_activity_events
+    (user_id, actor_name, actor_type, category, action, description, related_ref)
+  values
+    (v_profile.id, v_profile.full_name, 'customer', 'withdrawal', 'Withdrawal requested',
+     p_method || ' withdrawal of ' || p_amount::text || ' ' || v_asset || ' · ' || v_ref || '.', v_ref);
+
+  return v_withdrawal;
+end;
+$$;
+
+-- p_action: 'process' | 'request_verification' | 'record_payout' | 'reject'
+create or replace function public.minecore_review_withdrawal(
+  p_withdrawal_id uuid,
+  p_admin_id uuid,
+  p_action text,
+  p_reason text default null,
+  p_payout_ref text default null
+)
+returns public.minecore_withdrawals
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_w public.minecore_withdrawals%rowtype;
+  v_admin public.minecore_profiles%rowtype;
+  v_before text;
+  v_next text;
+  v_tx_status text;
+begin
+  select * into v_w from public.minecore_withdrawals where id = p_withdrawal_id for update;
+  if not found then
+    raise exception 'WITHDRAWAL_NOT_FOUND';
+  end if;
+  select * into v_admin from public.minecore_profiles where id = p_admin_id;
+  if not found then
+    raise exception 'ADMIN_NOT_FOUND';
+  end if;
+  if v_w.status in ('completed','rejected') then
+    raise exception 'WITHDRAWAL_FINAL';
+  end if;
+  if p_action not in ('process','request_verification','record_payout','reject') then
+    raise exception 'ACTION_INVALID';
+  end if;
+  if p_action = 'reject' and coalesce(trim(p_reason), '') = '' then
+    raise exception 'REASON_REQUIRED';
+  end if;
+  if p_action = 'record_payout' and coalesce(trim(p_payout_ref), '') = '' then
+    raise exception 'PAYOUT_REF_REQUIRED';
+  end if;
+
+  v_before := v_w.status;
+
+  if p_action = 'process' then
+    v_next := 'processing';
+    v_tx_status := 'processing';
+    update public.minecore_withdrawals
+       set status = v_next, reviewed_by = p_admin_id
+     where id = v_w.id returning * into v_w;
+  elsif p_action = 'request_verification' then
+    v_next := 'verification_required';
+    v_tx_status := 'pending';
+    update public.minecore_withdrawals
+       set status = v_next, reviewed_by = p_admin_id
+     where id = v_w.id returning * into v_w;
+  elsif p_action = 'record_payout' then
+    if v_w.status <> 'processing' then
+      raise exception 'WITHDRAWAL_NOT_PROCESSING';
+    end if;
+    v_next := 'completed';
+    v_tx_status := 'completed';
+    update public.minecore_withdrawals
+       set status = v_next, payout_ref = p_payout_ref, reviewed_by = p_admin_id
+     where id = v_w.id returning * into v_w;
+    -- Settle the hold: funds leave the platform.
+    perform public.minecore_wallet_settle(
+      v_w.user_id, v_w.asset, v_w.amount, 'withdrawal_payout', 'withdrawal', v_w.ref,
+      'Withdrawal ' || v_w.ref || ' paid out'
+    );
+  else
+    v_next := 'rejected';
+    v_tx_status := 'rejected';
+    update public.minecore_withdrawals
+       set status = v_next, rejection_reason = p_reason, reviewed_by = p_admin_id
+     where id = v_w.id returning * into v_w;
+    -- Return the held funds to available.
+    perform public.minecore_wallet_release(
+      v_w.user_id, v_w.asset, v_w.amount, 'withdrawal_refund', 'withdrawal', v_w.ref,
+      'Withdrawal ' || v_w.ref || ' rejected - funds returned'
+    );
+  end if;
+
+  update public.minecore_transactions
+     set status = v_tx_status
+   where related_ref = v_w.ref and type = 'withdrawal';
+
+  insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+  values
+    (v_w.user_id, 'customer',
+     case v_next
+       when 'processing' then 'Withdrawal approved for payout'
+       when 'verification_required' then 'Additional verification needed'
+       when 'completed' then 'Withdrawal completed'
+       else 'Withdrawal rejected'
+     end,
+     case v_next
+       when 'processing' then 'Your withdrawal ' || v_w.ref || ' has been approved and is being processed.'
+       when 'verification_required' then 'Withdrawal ' || v_w.ref || ' needs additional verification before payout.'
+       when 'completed' then 'Your withdrawal ' || v_w.ref || ' has been paid. Payout reference: ' || coalesce(p_payout_ref, '')
+       else 'Your withdrawal ' || v_w.ref || ' was rejected and the held amount was returned to your available balance. Reason: ' || coalesce(p_reason, '')
+     end,
+     'withdrawal', '/dashboard/withdraw');
+
+  insert into public.minecore_audit_logs
+    (admin_id, admin_name, admin_role, action, target_type, target_id, target_label, summary, before_state, after_state)
+  values
+    (v_admin.id, v_admin.full_name, v_admin.role, 'withdrawal.' || p_action, 'withdrawal', v_w.id::text,
+     v_w.ref || ' · ' || v_w.amount::text || ' ' || v_w.asset,
+     'Withdrawal ' || v_w.ref || ' moved to ' || v_next
+       || coalesce(' (' || p_reason || ')', '') || coalesce(' ref ' || p_payout_ref, ''),
+     v_before, v_next);
+
+  return v_w;
+end;
+$$;
+
+-- ---------------------------------------------------------------------
+-- 11. Contract / subscription purchase, accrual, expiry, cancellation
+-- ---------------------------------------------------------------------
+
+create or replace function public.minecore_purchase_contract(
+  p_user_id uuid,
+  p_machine_id uuid,
+  p_capacity numeric,
+  p_days integer
+)
+returns public.minecore_contracts
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_profile public.minecore_profiles%rowtype;
+  v_machine public.minecore_machines%rowtype;
+  v_contract public.minecore_contracts%rowtype;
+  v_rental jsonb := public.minecore_setting('rental');
+  v_rental_cost numeric(18,2);
+  v_service_fee numeric(18,2);
+  v_total numeric(18,2);
+  v_min_days integer;
+  v_max_days integer;
+  v_code text;
+  v_tx_ref text;
+begin
+  select * into v_profile from public.minecore_profiles where id = p_user_id;
+  if not found or v_profile.role <> 'customer' then
+    raise exception 'CUSTOMER_NOT_FOUND';
+  end if;
+  if v_profile.status <> 'active' then
+    raise exception 'ACCOUNT_NOT_ACTIVE';
+  end if;
+
+  select * into v_machine from public.minecore_machines where id = p_machine_id for update;
+  if not found then
+    raise exception 'MACHINE_NOT_FOUND';
+  end if;
+  if v_machine.status <> 'active' then
+    raise exception 'MACHINE_UNAVAILABLE';
+  end if;
+  if p_capacity is null or p_capacity <= 0 then
+    raise exception 'CAPACITY_INVALID';
+  end if;
+  if p_capacity > v_machine.available_capacity then
+    raise exception 'CAPACITY_UNAVAILABLE';
+  end if;
+  v_min_days := greatest(v_machine.min_days, coalesce((v_rental ->> 'minDurationDays')::integer, 1));
+  v_max_days := least(v_machine.max_days, coalesce((v_rental ->> 'maxDurationDays')::integer, 365));
+  if p_days is null or p_days < v_min_days or p_days > v_max_days then
+    raise exception 'DURATION_INVALID';
+  end if;
+
+  v_rental_cost := round(p_capacity * v_machine.price_per_unit_day * p_days, 2);
+  v_service_fee := round(v_rental_cost * coalesce((v_rental ->> 'serviceFeePct')::numeric, 0) / 100, 2);
+  v_total := round(v_rental_cost + v_service_fee, 2);
+  if v_total <= 0 then
+    raise exception 'TOTAL_INVALID';
+  end if;
+
+  -- Reserve the full contract cost from available cash into locked.
+  perform public.minecore_wallet_hold(
+    v_profile.id, 'USD', v_total, 'rental', 'contract', 'pending', 'Mining contract reservation'
+  );
+
+  v_code := 'MC-CT-' || to_char(now(), 'YYYY') || '-' ||
+            lpad(nextval('public.minecore_contract_code_seq')::text, 4, '0');
+
+  insert into public.minecore_contracts
+    (code, user_id, machine_id, machine_name, coin, capacity, capacity_unit, duration_days,
+     price_per_unit_day, total_cost, service_fee, start_date, end_date, status,
+     payout_frequency, locked_remaining)
+  values
+    (v_code, v_profile.id, v_machine.id, v_machine.name, v_machine.coin, p_capacity,
+     v_machine.capacity_unit, p_days, v_machine.price_per_unit_day, v_total, v_service_fee,
+     now(), now() + make_interval(days => p_days), 'active',
+     coalesce(public.minecore_setting('mining') ->> 'payoutFrequency', 'Daily'), v_total)
+  returning * into v_contract;
+
+  update public.minecore_ledger_entries
+     set reference_id = v_contract.code
+   where user_id = v_profile.id and reference_type = 'contract'
+     and reference_id = 'pending' and entry_type = 'rental';
+
+  update public.minecore_machines
+     set available_capacity = available_capacity - p_capacity
+   where id = v_machine.id;
+
+  v_tx_ref := 'TX-R' || lpad(nextval('public.minecore_tx_ref_seq')::text, 6, '0');
+  insert into public.minecore_transactions
+    (ref, user_id, type, coin, amount, usd_value, status, description, related_ref)
+  values
+    (v_tx_ref, v_profile.id, 'rental', 'USD', v_total, v_total, 'completed',
+     v_machine.name || ' · ' || p_capacity::text || ' ' || v_machine.capacity_unit || ' × ' || p_days::text || ' days',
+     v_code);
+
+  insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+  values (v_profile.id, 'customer', 'Contract activated',
+          v_machine.name || ' · ' || p_capacity::text || ' ' || v_machine.capacity_unit ||
+          ' for ' || p_days::text || ' days is now active. Contract ' || v_code || '.',
+          'contract', '/dashboard/contracts/' || v_contract.id::text);
+
+  if v_profile.admin_id is not null then
+    insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+    values (v_profile.admin_id, 'admin', 'New contract in your book',
+            v_profile.full_name || ' rented ' || p_capacity::text || ' ' || v_machine.capacity_unit ||
+            ' on ' || v_machine.name || ' for ' || p_days::text || ' days (' || v_code || ').',
+            'contract', '/admin/contracts/' || v_contract.id::text);
+  end if;
+
+  insert into public.minecore_activity_events
+    (user_id, actor_name, actor_type, category, action, description, related_ref)
+  values
+    (v_profile.id, v_profile.full_name, 'customer', 'rental', 'Mining contract activated',
+     'Rented ' || p_capacity::text || ' ' || v_machine.capacity_unit || ' on ' || v_machine.name ||
+     ' for ' || p_days::text || ' days (' || v_code || ').', v_code);
+
+  return v_contract;
+end;
+$$;
+
+-- Accrue one day of mining output. Idempotent per (contract, day).
+-- Also settles 1/N of the reserved rental cost from the locked bucket each day.
+create or replace function public.minecore_accrue_contract(
+  p_contract_id uuid,
+  p_day date default current_date
+)
+returns numeric
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_c public.minecore_contracts%rowtype;
+  v_machine public.minecore_machines%rowtype;
+  v_coin_amount numeric(24,8);
+  v_usd_value numeric(18,2);
+  v_daily_cost numeric(18,2);
+  v_remaining_locked numeric(18,2);
+  v_tx_ref text;
+begin
+  select * into v_c from public.minecore_contracts where id = p_contract_id for update;
+  if not found then
+    raise exception 'CONTRACT_NOT_FOUND';
+  end if;
+  if v_c.status <> 'active' then
+    return 0;
+  end if;
+  if p_day < v_c.start_date::date or p_day > v_c.end_date::date then
+    return 0;
+  end if;
+
+  if exists (select 1 from public.minecore_mining_records where contract_id = v_c.id and day = p_day) then
+    return 0;
+  end if;
+
+  select * into v_machine from public.minecore_machines where id = v_c.machine_id;
+  if not found then
+    return 0;
+  end if;
+
+  v_coin_amount := round(v_c.capacity * v_machine.est_daily_per_unit_coin, 8);
+  v_usd_value := round(v_coin_amount * public.minecore_coin_price(v_c.coin), 2);
+
+  insert into public.minecore_mining_records (contract_id, user_id, day, coin, amount, usd_value)
+  values (v_c.id, v_c.user_id, p_day, v_c.coin, v_coin_amount, v_usd_value);
+
+  if v_coin_amount > 0 then
+    perform public.minecore_wallet_credit(
+      v_c.user_id, v_c.coin, v_coin_amount, 'mining_reward', 'contract', v_c.code,
+      'Mining reward for ' || v_c.code || ' (' || p_day::text || ')'
+    );
+
+    v_tx_ref := 'TX-M' || lpad(nextval('public.minecore_tx_ref_seq')::text, 6, '0');
+    insert into public.minecore_transactions
+      (ref, user_id, type, coin, amount, usd_value, status, description, related_ref)
+    values
+      (v_tx_ref, v_c.user_id, 'mining_reward', v_c.coin, v_coin_amount, v_usd_value, 'completed',
+       'Daily mining output for ' || v_c.code, v_c.code);
+  end if;
+
+  -- Earn 1/N of the reserved rental cost for this day.
+  v_daily_cost := round(v_c.total_cost / v_c.duration_days, 2);
+  v_remaining_locked := greatest(0, v_c.locked_remaining - v_daily_cost);
+  v_daily_cost := v_c.locked_remaining - v_remaining_locked;
+
+  if v_daily_cost > 0 then
+    perform public.minecore_wallet_settle(
+      v_c.user_id, 'USD', v_daily_cost, 'rental_earned', 'contract', v_c.code,
+      'Rental cost earned for ' || v_c.code || ' (' || p_day::text || ')'
+    );
+  end if;
+
+  update public.minecore_contracts
+     set accumulated_coin = accumulated_coin + v_coin_amount,
+         accumulated_usd = round(accumulated_usd + v_usd_value, 2),
+         locked_remaining = v_remaining_locked
+   where id = v_c.id;
+
+  return v_coin_amount;
+end;
+$$;
+
+-- Accrue every active contract that has not been accrued for p_day yet.
+create or replace function public.minecore_accrue_all_contracts(p_day date default current_date)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  r record;
+  v_count integer := 0;
+begin
+  for r in
+    select id from public.minecore_contracts
+     where status = 'active'
+       and p_day between start_date::date and end_date::date
+       and not exists (
+         select 1 from public.minecore_mining_records m
+          where m.contract_id = public.minecore_contracts.id and m.day = p_day
+       )
+  loop
+    perform public.minecore_accrue_contract(r.id, p_day);
+    v_count := v_count + 1;
+  end loop;
+  return v_count;
+end;
+$$;
+
+-- Complete every active contract whose end date has passed.
+-- Releases machine capacity and clears any leftover locked rental balance.
+create or replace function public.minecore_expire_contracts(p_now timestamptz default now())
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  r record;
+  v_leftover numeric(18,2);
+  v_count integer := 0;
+begin
+  for r in
+    select * from public.minecore_contracts
+     where status = 'active' and end_date <= p_now
+     for update
+  loop
+    v_leftover := r.locked_remaining;
+
+    update public.minecore_contracts
+       set status = 'completed', locked_remaining = 0
+     where id = r.id;
+
+    if v_leftover > 0 then
+      perform public.minecore_wallet_settle(
+        r.user_id, 'USD', v_leftover, 'rental_expired', 'contract', r.code,
+        'Rental reservation settled at contract end for ' || r.code
+      );
+    end if;
+
+    update public.minecore_machines
+       set available_capacity = least(total_capacity, available_capacity + r.capacity)
+     where id = r.machine_id;
+
+    insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+    values (r.user_id, 'customer', 'Contract completed',
+            'Contract ' || r.code || ' (' || r.machine_name || ') has reached the end of its term.',
+            'contract', '/dashboard/contracts/' || r.id::text);
+
+    insert into public.minecore_activity_events
+      (user_id, actor_name, actor_type, category, action, description, related_ref)
+    values
+      (r.user_id, 'MineCore', 'system', 'contract', 'Contract completed',
+       'Contract ' || r.code || ' reached its end date and capacity was released.', r.code);
+
+    v_count := v_count + 1;
+  end loop;
+  return v_count;
+end;
+$$;
+
+-- Single scheduled entry point: complete expired subscriptions, then accrue today's output.
+create or replace function public.minecore_process_subscriptions(p_now timestamptz default now())
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_accrued integer;
+  v_expired integer;
+begin
+  v_expired := public.minecore_expire_contracts(p_now);
+  v_accrued := public.minecore_accrue_all_contracts(p_now::date);
+  return jsonb_build_object('expired', v_expired, 'accrued', v_accrued);
+end;
+$$;
+
+-- Cancel an active/pending contract: refund unearned reserved balance and release capacity.
+create or replace function public.minecore_cancel_contract(
+  p_contract_id uuid,
+  p_admin_id uuid,
+  p_reason text default null
+)
+returns public.minecore_contracts
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_c public.minecore_contracts%rowtype;
+  v_admin public.minecore_profiles%rowtype;
+  v_release numeric(18,2);
+  v_before text;
+  v_tx_ref text;
+begin
+  select * into v_c from public.minecore_contracts where id = p_contract_id for update;
+  if not found then
+    raise exception 'CONTRACT_NOT_FOUND';
+  end if;
+  select * into v_admin from public.minecore_profiles where id = p_admin_id;
+  if not found then
+    raise exception 'ADMIN_NOT_FOUND';
+  end if;
+  if v_c.status not in ('active','pending') then
+    raise exception 'CONTRACT_NOT_CANCELLABLE';
+  end if;
+
+  v_before := v_c.status;
+  v_release := case when v_c.status = 'active' then v_c.locked_remaining else v_c.total_cost end;
+
+  update public.minecore_contracts
+     set status = 'cancelled', locked_remaining = 0
+   where id = v_c.id
+   returning * into v_c;
+
+  if v_release > 0 then
+    perform public.minecore_wallet_release(
+      v_c.user_id, 'USD', v_release, 'refund', 'contract', v_c.code,
+      'Unearned rental balance released after contract ' || v_c.code || ' cancellation'
+    );
+    v_tx_ref := 'TX-RF' || lpad(nextval('public.minecore_tx_ref_seq')::text, 6, '0');
+    insert into public.minecore_transactions
+      (ref, user_id, type, coin, amount, usd_value, status, description, related_ref)
+    values
+      (v_tx_ref, v_c.user_id, 'refund', 'USD', v_release, v_release, 'completed',
+       'Unearned rental balance released after contract ' || v_c.code || ' cancellation', v_c.code);
+  end if;
+
+  update public.minecore_machines
+     set available_capacity = least(total_capacity, available_capacity + v_c.capacity)
+   where id = v_c.machine_id;
+
+  insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+  values (v_c.user_id, 'customer', 'Contract cancelled',
+          'Contract ' || v_c.code || ' was cancelled. Any unearned reserved balance has been returned to your available cash balance.',
+          'contract', '/dashboard/contracts/' || v_c.id::text);
+
+  insert into public.minecore_audit_logs
+    (admin_id, admin_name, admin_role, action, target_type, target_id, target_label, summary, before_state, after_state)
+  values
+    (v_admin.id, v_admin.full_name, v_admin.role, 'contract.cancelled', 'contract', v_c.id::text,
+     v_c.code || ' · ' || v_c.machine_name,
+     'Cancelled contract ' || v_c.code || coalesce('. Reason: ' || p_reason, ''),
+     v_before, 'cancelled');
+
+  return v_c;
+end;
+$$;
+
+-- Admin manual wallet adjustment (positive credits, negative debits).
+create or replace function public.minecore_post_adjustment(
+  p_user_id uuid,
+  p_admin_id uuid,
+  p_amount numeric,
+  p_reason text
+)
+returns numeric
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_admin public.minecore_profiles%rowtype;
+  v_before numeric(24,8);
+  v_after numeric(24,8);
+  v_tx_ref text;
+begin
+  if p_amount is null or p_amount = 0 then
+    raise exception 'ADJUSTMENT_AMOUNT_INVALID';
+  end if;
+  if coalesce(trim(p_reason), '') = '' then
+    raise exception 'REASON_REQUIRED';
+  end if;
+  select * into v_admin from public.minecore_profiles where id = p_admin_id;
+  if not found then
+    raise exception 'ADMIN_NOT_FOUND';
+  end if;
+  perform public.minecore_ensure_wallet(p_user_id, 'USD');
+  select available into v_before from public.minecore_wallets where user_id = p_user_id and coin = 'USD';
+
+  if p_amount > 0 then
+    v_after := public.minecore_wallet_credit(
+      p_user_id, 'USD', p_amount, 'adjustment', 'adjustment', p_admin_id::text, 'Manual adjustment · ' || p_reason
+    );
+  else
+    v_after := public.minecore_debit_available(
+      p_user_id, 'USD', abs(p_amount), 'adjustment', 'adjustment', p_admin_id::text, 'Manual adjustment · ' || p_reason
+    );
+  end if;
+
+  v_tx_ref := 'TX-AD' || lpad(nextval('public.minecore_tx_ref_seq')::text, 6, '0');
+  insert into public.minecore_transactions
+    (ref, user_id, type, coin, amount, usd_value, status, description)
+  values
+    (v_tx_ref, p_user_id, 'adjustment', 'USD', p_amount, p_amount, 'completed', 'Manual adjustment · ' || p_reason);
+
+  insert into public.minecore_notifications (user_id, audience, title, body, type, href)
+  values (p_user_id, 'customer', 'Wallet adjustment posted',
+          'A manual adjustment of ' || to_char(p_amount, 'FM990.00') ||
+          ' was posted to your cash balance. Reason: ' || p_reason || '.',
+          'system', '/dashboard/transactions');
+
+  insert into public.minecore_audit_logs
+    (admin_id, admin_name, admin_role, action, target_type, target_id, target_label, summary, before_state, after_state)
+  values
+    (v_admin.id, v_admin.full_name, v_admin.role, 'financial.adjustment', 'wallet', p_user_id::text,
+     'USD adjustment', 'Posted manual adjustment. Reason: ' || p_reason, v_before::text, v_after::text);
+
+  return v_after;
+end;
+$$;
+
+-- ---------------------------------------------------------------------
+-- 12. Views
+-- ---------------------------------------------------------------------
+
+create or replace view public.minecore_v_customer_summary as
+select
+  p.id as user_id,
+  p.full_name,
+  p.email,
+  p.status,
+  p.kyc_status,
+  p.admin_id,
+  coalesce(w.available_usd, 0) as available_usd,
+  coalesce(w.locked_usd, 0) as locked_usd,
+  coalesce(c.active_contracts, 0) as active_contracts,
+  coalesce(c.completed_contracts, 0) as completed_contracts,
+  coalesce(d.confirmed_deposits_usd, 0) as confirmed_deposits_usd,
+  coalesce(wd.completed_withdrawals_usd, 0) as completed_withdrawals_usd
+from public.minecore_profiles p
+left join lateral (
+  select
+    sum(wallet.available * public.minecore_coin_price(wallet.coin)) as available_usd,
+    sum(wallet.locked * public.minecore_coin_price(wallet.coin)) as locked_usd
+  from public.minecore_wallets wallet where wallet.user_id = p.id
+) w on true
+left join lateral (
+  select
+    count(*) filter (where status = 'active') as active_contracts,
+    count(*) filter (where status = 'completed') as completed_contracts
+  from public.minecore_contracts k where k.user_id = p.id
+) c on true
+left join lateral (
+  select sum(usd_value) as confirmed_deposits_usd
+  from public.minecore_deposits dp where dp.user_id = p.id and dp.status = 'confirmed'
+) d on true
+left join lateral (
+  select sum(usd_value) as completed_withdrawals_usd
+  from public.minecore_withdrawals wdw where wdw.user_id = p.id and wdw.status = 'completed'
+) wd on true
+where p.role = 'customer';
+
+-- ---------------------------------------------------------------------
+-- 13. Row Level Security + grants (service_role only)
+-- ---------------------------------------------------------------------
+
+do $$
+declare
+  r record;
+begin
+  for r in
+    select tablename from pg_tables
+     where schemaname = 'public' and tablename like 'minecore\_%'
+  loop
+    execute format('alter table public.%I enable row level security', r.tablename);
+    if exists (select 1 from pg_roles where rolname = 'anon') then
+      execute format('revoke all on table public.%I from anon, authenticated', r.tablename);
+    end if;
+    if exists (select 1 from pg_roles where rolname = 'service_role') then
+      execute format('grant all on table public.%I to service_role', r.tablename);
+    end if;
+  end loop;
+
+  for r in
+    select p.oid::regprocedure as sig
+      from pg_proc p
+      join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname = 'public' and p.proname like 'minecore\_%'
+  loop
+    execute format('revoke execute on function %s from public', r.sig);
+    if exists (select 1 from pg_roles where rolname = 'anon') then
+      execute format('revoke execute on function %s from anon, authenticated', r.sig);
+    end if;
+    if exists (select 1 from pg_roles where rolname = 'service_role') then
+      execute format('grant execute on function %s to service_role', r.sig);
+    end if;
+  end loop;
+
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    execute 'grant usage, select on all sequences in schema public to service_role';
+  end if;
+end;
+$$;
+
+-- ---------------------------------------------------------------------
+-- 14. Storage buckets
+-- ---------------------------------------------------------------------
+
+do $$
+begin
+  if to_regclass('storage.buckets') is not null then
+    insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types) values
+      ('minecore-avatars', 'minecore-avatars', true, 2097152, array['image/png','image/jpeg','image/webp']),
+      ('minecore-machine-images', 'minecore-machine-images', true, 5242880, array['image/png','image/jpeg','image/webp','image/svg+xml']),
+      ('minecore-deposit-proofs', 'minecore-deposit-proofs', false, 5242880, array['image/png','image/jpeg','image/webp','application/pdf']),
+      ('minecore-ticket-attachments', 'minecore-ticket-attachments', false, 5242880, array['image/png','image/jpeg','image/webp','application/pdf'])
+    on conflict (id) do update
+      set public = excluded.public,
+          file_size_limit = excluded.file_size_limit,
+          allowed_mime_types = excluded.allowed_mime_types;
+
+    -- Public buckets: anyone can read; writes happen through server-side
+    -- actions using the service role key (no anon/authenticated writes).
+    if to_regclass('storage.objects') is not null then
+      execute 'alter table storage.objects enable row level security';
+
+      if not exists (select 1 from pg_policies where schemaname = 'storage' and tablename = 'objects' and policyname = 'minecore_public_read') then
+        execute $pol$create policy "minecore_public_read" on storage.objects
+          for select using (bucket_id in ('minecore-avatars','minecore-machine-images'))$pol$;
+      end if;
+
+      if exists (select 1 from pg_roles where rolname = 'service_role') then
+        execute 'grant all on storage.objects to service_role';
+        execute 'grant all on storage.buckets to service_role';
+      end if;
+    end if;
+  else
+    raise notice 'storage schema not present - skipping storage buckets and policies';
+  end if;
+end;
+$$;
+
+-- ---------------------------------------------------------------------
+-- 15. Seed: permissions and role matrix
+-- ---------------------------------------------------------------------
+
+insert into public.minecore_permissions (key, group_name, label, description, risk) values
+  ('customers.view', 'Customers', 'View customers', 'See customers registered under own referral book.', null),
+  ('customers.manage', 'Customers', 'Manage customers', 'Suspend, reactivate and restrict customer accounts.', 'sensitive'),
+  ('machines.view', 'Mining', 'View machines', 'See the mining fleet and availability.', null),
+  ('machines.manage', 'Mining', 'Manage machines', 'Create, edit, activate and deactivate mining machines.', 'sensitive'),
+  ('contracts.view', 'Mining', 'View contracts', 'View rental contracts and performance.', null),
+  ('contracts.manage', 'Mining', 'Manage contracts', 'Suspend, cancel or adjust contracts.', 'sensitive'),
+  ('operations.view', 'Mining', 'View operations', 'Access mining operations, pool and maintenance data.', null),
+  ('deposits.view', 'Finance', 'View deposits', 'Inspect crypto and bank deposit requests.', null),
+  ('deposits.manage', 'Finance', 'Verify deposits', 'Confirm, reject or flag deposits.', 'critical'),
+  ('withdrawals.view', 'Finance', 'View withdrawals', 'Inspect withdrawal requests and destinations.', null),
+  ('withdrawals.manage', 'Finance', 'Approve withdrawals', 'Approve, process, reject and record payouts.', 'critical'),
+  ('finance.view', 'Finance', 'View financial reports', 'View revenue, liabilities and financial exports.', null),
+  ('finance.adjust', 'Finance', 'Post adjustments', 'Post manual financial adjustments.', 'critical'),
+  ('support.view', 'Support', 'View support tickets', 'Read customer support conversations.', null),
+  ('support.manage', 'Support', 'Manage support tickets', 'Reply, prioritise and resolve tickets.', null),
+  ('notifications.send', 'Governance', 'Send announcements', 'Send in-app notifications to customers.', 'sensitive'),
+  ('logs.view', 'Governance', 'View activity logs', 'Inspect customer and system activity logs.', null),
+  ('audit.view', 'Governance', 'View audit trail', 'Inspect the append-only administrator audit trail.', null),
+  ('security.view', 'Governance', 'View security monitoring', 'See failed logins, sessions and system status.', null),
+  ('admins.manage', 'Administration', 'Manage admin users', 'Appoint, suspend and edit administrator accounts.', 'critical'),
+  ('roles.manage', 'Administration', 'Manage roles & permissions', 'Edit role permission matrices.', 'critical'),
+  ('settings.view', 'Administration', 'View system settings', 'View platform configuration.', null),
+  ('settings.manage', 'Administration', 'Manage system settings', 'Change platform, payment, fee and security settings.', 'critical')
+on conflict (key) do update
+  set group_name = excluded.group_name, label = excluded.label,
+      description = excluded.description, risk = excluded.risk;
+
+insert into public.minecore_role_permissions (role, permission_key)
+select r.role, p.key
+from (values
+  ('super_admin', array[
+    'customers.view','customers.manage','machines.view','machines.manage','contracts.view','contracts.manage',
+    'operations.view','deposits.view','deposits.manage','withdrawals.view','withdrawals.manage','finance.view',
+    'finance.adjust','support.view','support.manage','notifications.send','logs.view','audit.view','security.view',
+    'admins.manage','roles.manage','settings.view','settings.manage']),
+  ('finance_admin', array[
+    'customers.view','contracts.view','deposits.view','deposits.manage','withdrawals.view','withdrawals.manage',
+    'finance.view','finance.adjust','logs.view','audit.view','security.view','notifications.send']),
+  ('operations_admin', array[
+    'customers.view','customers.manage','machines.view','machines.manage','contracts.view','contracts.manage',
+    'operations.view','logs.view','support.view','support.manage','notifications.send']),
+  ('support', array[
+    'customers.view','contracts.view','deposits.view','withdrawals.view','support.view','support.manage','logs.view']),
+  ('compliance', array[
+    'customers.view','customers.manage','contracts.view','deposits.view','withdrawals.view','withdrawals.manage',
+    'finance.view','logs.view','audit.view','security.view']),
+  ('analyst', array[
+    'customers.view','machines.view','contracts.view','operations.view','deposits.view','withdrawals.view',
+    'finance.view','logs.view','audit.view','security.view'])
+) as r(role, keys)
+cross join lateral unnest(r.keys) as k(key)
+join public.minecore_permissions p on p.key = k.key
+on conflict do nothing;
+
+-- ---------------------------------------------------------------------
+-- 16. Seed: platform settings
+-- ---------------------------------------------------------------------
+
+insert into public.minecore_system_settings (key, value, is_public) values
+  ('platform', '{
+    "name": "MineCore",
+    "legalName": "MineCore Infrastructure Ltd.",
+    "supportEmail": "support@minecore.io",
+    "maintenanceMode": false,
+    "maintenanceMessage": "MineCore is undergoing scheduled maintenance. Mining contracts continue to run; dashboards will return shortly."
+  }'::jsonb, true),
+  ('coinPrices', '{
+    "USD": 1, "BTC": 96420, "ETH": 3280, "USDT": 1, "USDC": 1,
+    "LTC": 104, "DOGE": 0.32, "KAS": 0.12, "ETC": 27, "BNB": 655
+  }'::jsonb, true),
+  ('networks', '[
+    {"id":"btc-mainnet","name":"Bitcoin","coin":"BTC","minConfirmations":2,"minDeposit":0.0005,"withdrawalFee":0.00015,"depositAddress":"DEMO-BTC-ADDRESS-REPLACE-ME","enabled":true},
+    {"id":"usdt-trc20","name":"Tron (TRC-20)","coin":"USDT","minConfirmations":6,"minDeposit":20,"withdrawalFee":1,"depositAddress":"DEMO-USDT-ADDRESS-REPLACE-ME","enabled":true},
+    {"id":"usdc-erc20","name":"Ethereum (ERC-20)","coin":"USDC","minConfirmations":6,"minDeposit":20,"withdrawalFee":2.5,"depositAddress":"DEMO-USDC-ADDRESS-REPLACE-ME","enabled":true},
+    {"id":"eth-erc20","name":"Ethereum (ERC-20)","coin":"ETH","minConfirmations":6,"minDeposit":0.01,"withdrawalFee":0.0025,"depositAddress":"DEMO-ETH-ADDRESS-REPLACE-ME","enabled":true},
+    {"id":"ltc-mainnet","name":"Litecoin","coin":"LTC","minConfirmations":3,"minDeposit":0.1,"withdrawalFee":0.001,"depositAddress":"DEMO-LTC-ADDRESS-REPLACE-ME","enabled":true},
+    {"id":"bnb-bep20","name":"BNB Smart Chain (BEP-20)","coin":"BNB","minConfirmations":10,"minDeposit":0.05,"withdrawalFee":0.001,"depositAddress":"DEMO-BNB-ADDRESS-REPLACE-ME","enabled":true},
+    {"id":"kas-mainnet","name":"Kaspa","coin":"KAS","minConfirmations":12,"minDeposit":50,"withdrawalFee":2,"depositAddress":"DEMO-KAS-ADDRESS-REPLACE-ME","enabled":true}
+  ]'::jsonb, false),
+  ('deposit', '{
+    "cryptoEnabled": true,
+    "bankEnabled": true,
+    "minCryptoUsd": 20,
+    "minBankUsd": 100,
+    "confirmationsNote": "Deposits are credited after the required network confirmations. Confirmation times vary by network."
+  }'::jsonb, true),
+  ('withdraw', '{
+    "minUsd": 25,
+    "maxUsdDaily": 25000,
+    "cryptoFeePct": 0.5,
+    "bankFeeFlat": 5,
+    "processingHours": 24,
+    "require2fa": true
+  }'::jsonb, true),
+  ('bank', '{
+    "bankName": "DEMO Bank - replace in admin settings",
+    "accountName": "MineCore Infrastructure Ltd.",
+    "accountNumber": "DEMO-0000000000",
+    "referencePrefix": "MCB",
+    "instructions": "Use your unique deposit reference as the transfer narration. Bank deposits are matched within 1 business day."
+  }'::jsonb, false),
+  ('rental', '{
+    "serviceFeePct": 1.5,
+    "minDurationDays": 7,
+    "maxDurationDays": 365,
+    "earlyTerminationFeePct": 5,
+    "autoRenew": false
+  }'::jsonb, true),
+  ('mining', '{
+    "payoutFrequency": "Daily",
+    "discrepancyThresholdPct": 4,
+    "poolUrl": "stratum+tcp://pool.minecore.io:3333",
+    "workerPrefix": "mc-",
+    "maintenanceWindow": "Tuesdays 02:00-04:00 UTC"
+  }'::jsonb, false),
+  ('security', '{
+    "sessionTimeoutMinutes": 120,
+    "maxLoginAttempts": 5,
+    "lockoutMinutes": 15,
+    "requireAdmin2fa": true,
+    "passwordMinLength": 10
+  }'::jsonb, false),
+  ('notifications', '{
+    "emailOnDeposit": true,
+    "emailOnWithdrawal": true,
+    "emailOnMiningPayout": true,
+    "emailOnContractEnd": true
+  }'::jsonb, false)
+on conflict (key) do nothing;
+
+-- ---------------------------------------------------------------------
+-- 17. Seed: legal documents (terms and conditions in the system)
+-- ---------------------------------------------------------------------
+
+insert into public.minecore_legal_documents (slug, version, title, effective_date, body, is_current)
+values
+(
+  'terms',
+  '1.0',
+  'Terms and Conditions',
+  date '2026-12-22',
+  $terms$MINECORE TERMS AND CONDITIONS
+Version 1.0 - Effective 22 December 2026
+
+1. ACCEPTANCE OF THESE TERMS
+These Terms and Conditions ("Terms") govern the MineCore platform, website, customer dashboard and related services ("Platform"), operated by MineCore Infrastructure Ltd. ("MineCore", "we", "us"). By creating an account, ticking the acceptance box at sign-up, or using the Platform, you agree to these Terms, the Privacy Policy and the Mining Risk Disclosure. If you do not agree, do not create an account or use the Platform.
+
+2. ELIGIBILITY AND ACCOUNTS
+2.1 You must be at least 18 years old and legally able to enter into binding contracts in your jurisdiction.
+2.2 Customer accounts are opened with a valid administrator referral code. Your account is registered under the administrator whose code you used. That administrator and the root administrator can view your account for support and compliance purposes.
+2.3 You must give accurate registration details and keep them current. You are responsible for keeping your password, email verification codes and devices secure.
+2.4 We may refuse, suspend or restrict an account for security, compliance, suspected fraud or breach of these Terms. Staff actions are recorded in the audit trail.
+
+3. THE SERVICE
+3.1 MineCore owns or operates mining hardware and makes a portion of its capacity available to customers for fixed terms ("Contract" or "Subscription").
+3.2 Renting capacity does not give you ownership of any machine, physical possession of equipment, or any share, security or investment product. MineCore is not a bank, custodian, exchange, investment adviser or collective investment scheme.
+3.3 Capacity shown on the Platform is indicative until a Contract is confirmed. A Contract is formed when the Platform reserves the rental cost from your available balance, reduces the machine's available capacity and records the Contract in your dashboard.
+
+4. PRICING, FEES AND PAYMENT
+4.1 Rental pricing is shown per capacity unit per day and is fixed for a Contract when confirmed. A service fee, shown as a percentage of rental cost at checkout, is added to each Contract.
+4.2 Deposits can be made in supported crypto assets or by bank transfer. Crypto deposits are credited after the required confirmations and review. Bank deposits are matched using the deposit reference shown on the deposit screen.
+4.3 Withdrawal fees and minimum amounts are shown before you submit a withdrawal. Withdrawals are reviewed and may be held for additional verification.
+4.4 You are responsible for sending assets on the correct network and giving accurate destination details. Assets sent on the wrong network or to the wrong address may be lost permanently.
+4.5 All fees and limits come from the live platform configuration and may change for future transactions.
+
+5. MINING OUTPUT - NO GUARANTEE
+5.1 Any output, revenue, yield or return figure on the Platform is an estimate derived from machine specifications, network conditions and reference prices. It is illustrative only and is not a forecast, promise or guarantee of future results.
+5.2 Actual output may be lower than any estimate or may be zero. You should read the Mining Risk Disclosure in full before renting. You can lose the full rental cost.
+
+6. CONTRACT TERM, CANCELLATION AND SUSPENSION
+6.1 Contracts run for the fixed number of days selected at checkout.
+6.2 Administrators may suspend or cancel a Contract where these Terms, the operations policy, the law or a security or compliance review require it. If an active Contract is cancelled, any unearned reserved amount is returned to your available balance and recorded in your transaction ledger.
+6.3 When a Contract reaches its end date it is completed automatically and the rented capacity is released. If auto-renew is enabled for your account, a new term starts only where you have agreed to it.
+6.4 Early termination by a customer, where offered, may be subject to the early-termination fee shown in the platform settings.
+
+7. DEPOSITS, WITHDRAWALS AND WALLET
+7.1 Your wallet shows available and locked balances. Funds are locked while held for a withdrawal review or reserved for an active Contract.
+7.2 A withdrawal request moves the requested amount from available to locked. On approval and payout it leaves the wallet. On rejection the held amount returns to available.
+7.3 Identity verification (KYC) must be complete before withdrawals. We may request more information before approving a deposit or withdrawal.
+
+8. ACCEPTABLE USE
+You agree not to: use the Platform for an unlawful purpose, including money laundering, terrorist financing or sanctions evasion; impersonate any person or support agent; create accounts with invalid referral codes; access another customer's account or bypass access controls; scrape or overload the Platform; or infringe the rights of MineCore or third parties.
+
+9. SUSPENSION AND TERMINATION
+We may suspend, restrict or close an account or Contract where we reasonably believe there is a security risk, a breach of these Terms, a legal or regulatory requirement, or a failed verification check. Where permitted by law we will give notice and explain the reason. Funds not subject to a lawful hold remain yours and can be withdrawn after verification.
+
+10. AVAILABILITY AND CHANGES
+The Platform is provided on an "as available" basis. We may perform maintenance, change features and change fees and limits for the future. We do not warrant that the Platform will be uninterrupted or error-free. Machines may be taken offline for maintenance; the platform operations policy determines how affected periods are treated.
+
+11. INTELLECTUAL PROPERTY
+The MineCore name, logo, interface, text and software are owned by MineCore or its licensors. You receive a limited, non-transferable right to use the Platform for your own lawful use. You may not copy, resell or reverse engineer the Platform except as permitted by law.
+
+12. LIMITATION OF LIABILITY
+To the fullest extent permitted by law, MineCore is not liable for indirect, incidental, special or consequential losses, including loss of profits, loss of digital assets or loss of data, arising from use of the Platform or from mining output being lower than estimated. Nothing in these Terms excludes liability that cannot be excluded by law.
+
+13. CHANGES TO THESE TERMS
+We may update these Terms for legal, regulatory or operational reasons. Material changes are communicated through the Platform or by email before they take effect. Continued use after the effective date means you accept the updated Terms. The version you accepted at sign-up is recorded with your account.
+
+14. GOVERNING LAW AND DISPUTES
+These Terms are governed by the laws of the jurisdiction stated by MineCore on its website at the time of the dispute. The operator's registered address and dispute forum are to be confirmed by counsel before launch. Nothing here removes consumer rights you have under mandatory local law.
+
+15. CONTACT
+Questions about these Terms can be sent through the contact page or to support@minecore.io.
+
+By ticking the acceptance box at sign-up you confirm that you have read and agree to these Terms and Conditions, the Privacy Policy and the Mining Risk Disclosure.$terms$,
+  true
+),
+(
+  'privacy',
+  '1.0',
+  'Privacy Policy',
+  date '2026-12-22',
+  $privacy$MINECORE PRIVACY POLICY
+Version 1.0 - Effective 22 December 2026
+
+1. SCOPE
+This Privacy Policy explains how MineCore Infrastructure Ltd. ("MineCore", "we", "us") handles personal data collected through the website, customer dashboard and support channels.
+
+2. DATA WE COLLECT
+Account data: full name, email address, phone number, country of residence, role, account status, referral code, a hash of your password (never the plain password), email verification records and the version of the Terms you accepted.
+Financial and transaction data: wallet balances, ledger and transaction history, Contract records, estimated output records, deposit and withdrawal requests, amounts, assets, networks, bank reference details, payout references and saved payout destinations.
+Technical and security data: IP address, device and browser information, session records, login history, security events and an administrative audit trail.
+Support data: messages you send through contact forms, support tickets and email.
+
+3. HOW WE USE DATA
+We use personal data to create and administer accounts, process deposits and withdrawals, activate and run Contracts, display your dashboard, keep the Platform secure, prevent fraud, meet legal and record-keeping duties, and send service messages about deposits, withdrawals, Contracts and security. We do not sell personal data.
+
+4. WHO CAN SEE YOUR DATA
+You can see your own profile, wallet, Contracts, transactions and tickets. Your referring administrator and the root administrator can see your account for support and compliance. Finance staff see payment records, support staff see tickets and compliance staff see audit records, each limited to their role. Service providers such as hosting, database and email delivery providers process data for us under contract. Authorities receive data where the law requires it. Other administrators cannot see your account. Staff access is logged in the audit trail.
+
+5. COOKIES AND SESSIONS
+We use strictly necessary cookies to keep you signed in. The session cookie is http-only and holds an opaque session token; the server stores only a hash of that token. We do not use advertising cookies.
+
+6. RETENTION
+We keep account and profile data while your account is active and afterwards as required by law. Transaction, Contract and payout records are kept for the period required for financial and tax record-keeping. Security and audit logs are kept as long as needed to investigate incidents and show compliance.
+
+7. SECURITY
+Passwords are stored as salted scrypt hashes. Verification codes and session tokens are stored as SHA-256 hashes with expiry times. Database tables are protected by row-level security and are reachable only from our server using a private key. No method of transmission or storage is completely secure; protect your password and verification codes and tell us at once about suspected unauthorised access.
+
+8. YOUR RIGHTS
+Depending on your jurisdiction you may have the right to access, correct or delete personal data, to object to or restrict certain processing, to data portability and to complain to a supervisory authority. Contact support@minecore.io. We may need to verify your identity before acting on a request.
+
+9. INTERNATIONAL TRANSFERS
+Our service providers may process data in other countries. Where required we use appropriate safeguards for international transfers.
+
+10. CHANGES
+We may update this Privacy Policy. Material changes are communicated through the Platform or by email. The effective date above shows when the policy last changed.
+
+11. CONTACT
+Send privacy questions through the contact page, a support ticket or support@minecore.io.$privacy$,
+  true
+),
+(
+  'mining-risk-disclosure',
+  '1.0',
+  'Mining Risk Disclosure',
+  date '2026-12-22',
+  $risk$MINECORE MINING RISK DISCLOSURE
+Version 1.0 - Effective 22 December 2026
+
+READ THIS BEFORE RENTING. Mining capacity rental is risky. Estimated output shown anywhere on MineCore is an illustration, not a promise. You can lose money on a Contract, including the full rental cost, if output is lower than expected or zero. Only commit funds you can afford to have tied up for the full Contract term.
+
+1. NO GUARANTEED RETURNS
+MineCore does not guarantee any level of mining output, revenue, yield or profit. Every figure labelled "estimated", "illustrative" or "projected" is based on assumptions that may not hold. Past performance of a machine or network is not a reliable indicator of future results.
+
+2. NETWORK DIFFICULTY AND PROTOCOL CHANGES
+Mining difficulty adjusts based on total network hashrate. When difficulty rises, the same machine earns less. Protocol changes, including halving events, algorithm changes or network upgrades, can reduce rewards or change how a machine participates.
+
+3. COIN PRICE VOLATILITY
+Mining rewards are denominated in a cryptocurrency while your rental cost is paid in US dollars. A fall in coin price reduces the USD value of the same output and can make a Contract unprofitable even when the machine runs normally.
+
+4. OPERATIONAL RISK AND DOWNTIME
+Machines can fail, need repair or be taken offline for planned or emergency maintenance. Hosting facilities can lose power, cooling or connectivity. Pool luck, orphaned blocks and reward variance make daily output fluctuate. Downtime reduces actual output compared with estimates.
+
+5. CONTRACT COMMITMENT
+Rental cost is reserved from your available cash balance when a Contract is activated and is earned over the term. Early termination may not be available or may carry a fee. Do not rent with funds you may need before the Contract ends.
+
+6. PAYMENT, CUSTODY AND COUNTERPARTY RISK
+Deposits and withdrawals are reviewed manually and can take time or need extra verification. Crypto transfers are irreversible. Third-party payment networks, blockchain networks, banks and hosting providers can fail. Holding assets on a platform carries custody risk.
+
+7. REGULATORY AND LEGAL RISK
+The legal and regulatory treatment of crypto assets and mining varies by country and can change. You are responsible for understanding and complying with the rules and taxes that apply to you.
+
+8. PLATFORM AND ACCOUNT RISK
+Accounts can be suspended or restricted for security, compliance or breach of the Terms. Withdrawals can be held for extra verification. Security incidents cannot be ruled out despite reasonable controls. Machine availability and fees can change for the future.
+
+9. NO FINANCIAL, LEGAL OR TAX ADVICE
+Nothing on MineCore is financial, investment, legal or tax advice or a recommendation to rent any machine. Consider independent advice appropriate to your circumstances and read the Terms of Service and Privacy Policy with this disclosure.
+
+By confirming a rental you acknowledge that you have read this Mining Risk Disclosure and understand that estimated output is variable and not guaranteed.$risk$,
+  true
+)
+on conflict (slug, version) do update
+  set title = excluded.title,
+      effective_date = excluded.effective_date,
+      body = excluded.body,
+      is_current = excluded.is_current;
+
+-- ---------------------------------------------------------------------
+-- 18. Seed: machine catalogue
+-- ---------------------------------------------------------------------
+
+insert into public.minecore_machines
+  (slug, name, series, category, algorithm, coin, supported_coins, hashrate_value, hashrate_unit,
+   power_w, efficiency, efficiency_unit, cooling, total_capacity, available_capacity, capacity_unit,
+   price_per_unit_day, est_daily_per_unit_coin, min_days, max_days, status, featured, tagline, description, features, art)
+values
+  ('atlas-s21-pro', 'Atlas S21 Pro', 'Atlas Air Series', 'SHA-256', 'SHA-256', 'BTC', array['BTC'], 234, 'TH/s',
+   3510, 15.0, 'J/TH', 'Air-cooled dual fan', 420, 186, 'TH/s',
+   0.092, 0.00000162, 7, 365, 'active', true,
+   'The flagship workhorse for Bitcoin mining contracts.',
+   'The Atlas S21 Pro is our most-deployed SHA-256 machine. It pairs high hash rate with disciplined power efficiency, making it the default choice for customers building medium- to long-term Bitcoin mining exposure.',
+   array['234 TH/s nameplate hashrate','15.0 J/TH efficiency','Dual redundant PSU support','24/7 firmware and thermal monitoring'], 'air'),
+  ('atlas-hydro-h2', 'Atlas Hydro H2', 'Atlas Hydro Series', 'Hydro', 'SHA-256', 'BTC', array['BTC'], 335, 'TH/s',
+   5360, 16.0, 'J/TH', 'Hydro-cooled loop', 600, 428, 'TH/s',
+   0.088, 0.00000155, 14, 365, 'active', true,
+   'Hydro-cooled density for larger Bitcoin allocations.',
+   'Deployed inside our liquid-cooled halls, the Hydro H2 sustains high hash rate across long contracts with controlled thermals and quieter operation than air-cooled fleets.',
+   array['335 TH/s per unit','Liquid-cooled thermal stability','Ideal for 90-day+ contracts','Reduced thermal throttling in ambient heat'], 'hydro'),
+  ('atlas-s19k-value', 'Atlas S19k Value', 'Atlas Entry Series', 'SHA-256', 'SHA-256', 'BTC', array['BTC'], 120, 'TH/s',
+   2760, 23.0, 'J/TH', 'Air-cooled dual fan', 280, 64, 'TH/s',
+   0.074, 0.00000138, 7, 180, 'active', false,
+   'Lower entry price per TH/s for flexible terms.',
+   'A proven generation of SHA-256 hardware offered at a lower entry price per TH/s. Best suited to customers testing capacity or optimising cost per hash over shorter terms.',
+   array['120 TH/s nameplate hashrate','Low entry price per TH/s','Short minimum duration','Shared-shift monitoring and alarms'], 'air'),
+  ('atlas-immersion-i4', 'Atlas Immersion I4', 'Atlas Immersion Series', 'Immersion', 'SHA-256', 'BTC', array['BTC'], 280, 'TH/s',
+   4480, 16.0, 'J/TH', 'Dielectric immersion', 500, 315, 'TH/s',
+   0.086, 0.00000152, 14, 365, 'active', true,
+   'Immersion-cooled capacity for steady uptime.',
+   'Immersion-cooled units run inside sealed dielectric tanks with independent telemetry. They are a strong fit for long-duration contracts where thermal headroom matters.',
+   array['280 TH/s per unit','Full immersion thermal control','Independent tank telemetry','Premium uptime profile'], 'rack'),
+  ('core-mini-c1', 'Core Mini C1', 'Core Home Series', 'SHA-256', 'SHA-256', 'BTC', array['BTC'], 12, 'TH/s',
+   310, 25.8, 'J/TH', 'Air-cooled compact', 96, 72, 'TH/s',
+   0.062, 0.00000112, 30, 180, 'active', false,
+   'Small-ticket capacity for first-time customers.',
+   'A compact SHA-256 line with smaller capacity units, making it easy to start with a modest allocation and scale up as you learn the platform.',
+   array['12 TH/s per unit','Low minimum ticket','Great for first contracts','Same managed hosting as flagship fleets'], 'compact'),
+  ('nova-scrypt-l9', 'Nova Scrypt L9', 'Nova Altcoin Series', 'Scrypt', 'Scrypt', 'LTC', array['LTC','DOGE'], 16.2, 'GH/s',
+   3360, 0.21, 'J/MH', 'Air-cooled dual fan', 26, 14.5, 'GH/s',
+   0.126, 0.00205, 14, 180, 'active', true,
+   'Scrypt capacity settled in Litecoin, mining merge-friendly altcoins.',
+   'Nova L9 units provide Scrypt hash power for altcoin exposure. Contracts are denominated in GH/s and outputs are tracked in LTC with DOGE merge-mining support.',
+   array['16.2 GH/s per unit','LTC output with DOGE merge support','Higher revenue-per-hash profile','Air-cooled managed hosting'], 'air'),
+  ('kaspa-ks7', 'Kaspa KS7', 'Kaspa Series', 'kHeavyHash', 'kHeavyHash', 'KAS', array['KAS'], 40, 'TH/s',
+   3400, 85.0, 'J/TH', 'Air-cooled dual fan', 60, 44, 'TH/s',
+   3.1, 42, 7, 180, 'active', true,
+   'High-throughput kHeavyHash capacity for Kaspa.',
+   'KS7 machines mine KAS on the kHeavyHash algorithm with fast block times. Output estimates are more sensitive to network hashrate growth, so review the risk disclosure carefully.',
+   array['40 TH/s per unit','kHeavyHash algorithm','KAS settlement','Short minimum contract'], 'air'),
+  ('etchash-e9-pro', ' Etchash E9 Pro', 'Etchash Series', 'Etchash', 'Etchash', 'ETC', array['ETC'], 11, 'GH/s',
+   3000, 0.27, 'J/MH', 'Air-cooled dual fan', 24, 21, 'GH/s',
+   0.18, 0.011, 14, 180, 'maintenance', false,
+   'Etchash capacity - currently in scheduled maintenance.',
+   'E9 Pro units provide Etchash hash power for Ethereum Classic contracts. This line is undergoing scheduled maintenance; new rentals reopen once the availability check completes.',
+   array['11 GH/s per unit','Etchash algorithm','ETC settlement','Maintenance window: Tuesdays UTC'], 'air')
+on conflict (slug) do nothing;
+
+-- ---------------------------------------------------------------------
+-- 19. Seed: starter administrator accounts
+--     Password for both accounts: MineCore#2026 (scrypt hash)
+--     CHANGE THESE PASSWORDS after the first sign-in.
+-- ---------------------------------------------------------------------
+
+insert into public.minecore_profiles
+  (role, full_name, email, phone, country, password_hash, referral_code, status, kyc_status,
+   email_verified_at, terms_version, terms_accepted_at, two_factor_enabled, avatar_tone, admin_note)
+values
+  ('super_admin', 'Adaeze Nwosu', 'super@minecore.io', '+234 801 000 0001', 'Nigeria',
+   'scrypt$16384$8$1$b1c9e7f0a2d4c6e8f0a1b2c3d4e5f607$9b62d26ef26be50476f2c3c30d94c05ec4d5f5dec8a6458a1376fea9da28f2823dd66490905426dc03106c6f80c31d07412252f7dc5ad689143271c2d4b8d4e9',
+   'MC-ROOT-0001', 'active', 'verified', now(), '1.0', now(), false, 0,
+   'Seeded root administrator. Change the default password after first sign-in.'),
+  ('operations_admin', 'Tunde Bakare', 'admin@minecore.io', '+234 802 114 4821', 'Nigeria',
+   'scrypt$16384$8$1$b1c9e7f0a2d4c6e8f0a1b2c3d4e5f607$9b62d26ef26be50476f2c3c30d94c05ec4d5f5dec8a6458a1376fea9da28f2823dd66490905426dc03106c6f80c31d07412252f7dc5ad689143271c2d4b8d4e9',
+   'MC-GOLD-4821', 'active', 'verified', now(), '1.0', now(), false, 1,
+   'Seeded operations administrator. Change the default password after first sign-in.')
+on conflict (email) do nothing;
+
+-- Record terms acceptance for seeded admins (no-op if already present).
+insert into public.minecore_terms_acceptances (user_id, document_slug, document_version)
+select id, 'terms', '1.0' from public.minecore_profiles
+ where email in ('super@minecore.io', 'admin@minecore.io')
+on conflict do nothing;
+
+-- ---------------------------------------------------------------------
+-- 20. Done
+-- ---------------------------------------------------------------------
+do $$
+begin
+  raise notice 'MineCore seed.db applied: % minecore_ tables, % legal documents, % machines.',
+    (select count(*) from pg_tables where schemaname = 'public' and tablename like 'minecore\_%'),
+    (select count(*) from public.minecore_legal_documents),
+    (select count(*) from public.minecore_machines);
+end;
+$$;
