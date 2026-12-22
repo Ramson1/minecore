@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { io } from "next/cache";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -68,6 +69,7 @@ const STEPS = [
 ];
 
 export default async function HowItWorksPage() {
+  await io();
   const settings = getSettings();
   const exampleFee = settings.rental.serviceFeePct;
 

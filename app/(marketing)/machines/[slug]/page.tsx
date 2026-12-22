@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { io } from "next/cache";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import {
@@ -44,6 +45,7 @@ const SLAB_TEXTURE_KEYS = new Set<string>([
 ]);
 
 export async function generateMetadata({ params }: { params: Promise<Params> }): Promise<Metadata> {
+  await io();
   const { slug } = await params;
   const machine = getMachine(slug);
   if (!machine) return { title: "Machine not found" };
@@ -57,6 +59,7 @@ export async function generateMetadata({ params }: { params: Promise<Params> }):
 export const instant = false;
 
 export default async function MachineDetailPage({ params }: { params: Promise<Params> }) {
+  await io();
   const { slug } = await params;
   const machine = getMachine(slug);
   if (!machine || machine.status === "inactive") notFound();

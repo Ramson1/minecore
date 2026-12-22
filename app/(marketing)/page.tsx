@@ -1,4 +1,5 @@
 ﻿import Link from "next/link";
+import { io } from "next/cache";
 import {
   Activity,
   ArrowRight,
@@ -52,6 +53,7 @@ const PROCESS_STEPS = [
 ];
 
 export default async function HomePage() {
+  await io();
   const featured = featuredMachines();
   const settings = getSettings();
   const heroMachine = getMachine("atlas-s21-pro") ?? featured[0];

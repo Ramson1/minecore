@@ -4,13 +4,13 @@ import { listMachines } from "@/lib/repo";
 
 const base = (process.env.NEXT_PUBLIC_APP_URL ?? "https://minecore.io").replace(/\/$/, "");
 
-async function getBuildTime() {
+async function getBuildData() {
   "use cache";
-  return new Date();
+  return { now: new Date(), machines: listMachines() };
 }
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
-  const now = await getBuildTime();
+  const { now, machines } = await getBuildData();
 
   const staticPaths: Array<{ path: string; priority: number; changeFrequency: "daily" | "weekly" | "monthly" | "yearly" }> = [
     { path: "", priority: 1, changeFrequency: "weekly" },
@@ -24,7 +24,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     { path: "/legal/mining-risk-disclosure", priority: 0.4, changeFrequency: "yearly" },
   ];
 
-  const machineEntries = listMachines()
+  const machineEntries = machines
     .filter((m) => m.status === "active")
     .map((m) => ({
       url: `${base}/machines/${m.slug}`,

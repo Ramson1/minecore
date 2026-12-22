@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { io } from "next/cache";
 import Link from "next/link";
 import { Suspense } from "react";
 import { ArrowRight, RotateCcw, Search, SlidersHorizontal } from "lucide-react";
@@ -83,7 +84,8 @@ function filterMachines(params: MachinesSearch) {
   return { rows: sorted, q, category, availability, sort };
 }
 
-function MachinesResults({ params }: { params: MachinesSearch }) {
+async function MachinesResults({ params }: { params: MachinesSearch }) {
+  await io();
   const { rows, q, category, availability, sort } = filterMachines(params);
   const total = listMachines({ includeInactive: true }).filter((m) => m.status !== "inactive").length;
   const filtered = Boolean(q || category || availability === "available" || sort !== "recommended");
@@ -161,6 +163,7 @@ export default async function MachinesPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const sp = await searchParams;
+  await io();
   const query = {
     q: pick(sp.q) ?? "",
     category: pick(sp.category) ?? "",
