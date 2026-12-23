@@ -42,6 +42,11 @@ export const metadata: Metadata = {
   description:
     "MineCore owns and operates professional mining hardware and rents hashrate capacity through fixed-term contracts. Review estimated outputs, contracts and risk disclosures before renting.",
   applicationName: "MineCore",
+  appleWebApp: {
+    capable: true,
+    title: "MineCore",
+    statusBarStyle: "black-translucent",
+  },
   keywords: ["mining power rental", "hashrate", "mining contracts", "MineCore"],
   openGraph: {
     title: "MineCore — Power Your Crypto Mining Journey",
