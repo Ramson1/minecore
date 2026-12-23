@@ -2155,16 +2155,33 @@ begin
     -- Public buckets: anyone can read; writes happen through server-side
     -- actions using the service role key (no anon/authenticated writes).
     if to_regclass('storage.objects') is not null then
-      execute 'alter table storage.objects enable row level security';
+      -- Supabase owns storage.objects as supabase_admin and enables RLS by
+      -- default. Only try to enable RLS when it is off, and skip if this
+      -- role does not own the table.
+      if not (select c.relrowsecurity from pg_class c where c.oid = 'storage.objects'::regclass) then
+        begin
+          execute 'alter table storage.objects enable row level security';
+        exception when insufficient_privilege then
+          raise notice 'cannot enable RLS on storage.objects - skipping (enable it in Storage settings)';
+        end;
+      end if;
 
       if not exists (select 1 from pg_policies where schemaname = 'storage' and tablename = 'objects' and policyname = 'minecore_public_read') then
-        execute $pol$create policy "minecore_public_read" on storage.objects
-          for select using (bucket_id in ('minecore-avatars','minecore-machine-images'))$pol$;
+        begin
+          execute $pol$create policy "minecore_public_read" on storage.objects
+            for select using (bucket_id in ('minecore-avatars','minecore-machine-images'))$pol$;
+        exception when insufficient_privilege then
+          raise notice 'cannot create policy on storage.objects - skipping (add the read policy in Storage settings)';
+        end;
       end if;
 
       if exists (select 1 from pg_roles where rolname = 'service_role') then
-        execute 'grant all on storage.objects to service_role';
-        execute 'grant all on storage.buckets to service_role';
+        begin
+          execute 'grant all on storage.objects to service_role';
+          execute 'grant all on storage.buckets to service_role';
+        exception when insufficient_privilege then
+          raise notice 'cannot grant storage privileges to service_role - skipping';
+        end;
       end if;
     end if;
   else
