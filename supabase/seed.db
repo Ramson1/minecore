@@ -17,8 +17,10 @@
 --
 -- Sign-in for the starter accounts (change these passwords after the
 -- first login):
---   super@minecore.io  / MineCore#2026  (super_admin, code MC-ROOT-0001)
---   admin@minecore.io  / MineCore#2026  (operations_admin, code MC-GOLD-4821)
+--   super@minecore.io    / MineCore#2026  (super_admin, code MC-ROOT-0001)
+--   admin@minecore.io    / MineCore#2026  (operations_admin, code MC-GOLD-4821)
+--   customer@minecore.io / MineCore#2026  (customer under admin@minecore.io,
+--                                          opening USD test balance 2500)
 --
 -- Notes:
 --   - Passwords are hashed in the app with scrypt (format
@@ -2572,10 +2574,49 @@ values
    'Seeded operations administrator. Change the default password after first sign-in.')
 on conflict (email) do nothing;
 
--- Record terms acceptance for seeded admins (no-op if already present).
+-- Seeded test customer account (customer@minecore.io / MineCore#2026).
+-- Created once; safe to run again. Opening USD balance is 2500 for testing.
+do $$
+declare
+  v_admin_id uuid;
+  v_customer_id uuid;
+  v_coin text;
+begin
+  if exists (select 1 from public.minecore_profiles where lower(email) = 'customer@minecore.io') then
+    return;
+  end if;
+
+  select id into v_admin_id from public.minecore_profiles where lower(email) = 'admin@minecore.io';
+  if v_admin_id is null then
+    raise notice 'admin@minecore.io not found - skipping test customer';
+    return;
+  end if;
+
+  insert into public.minecore_profiles
+    (role, full_name, email, phone, country, password_hash, admin_id, status, kyc_status,
+     email_verified_at, terms_version, terms_accepted_at, two_factor_enabled, avatar_tone, admin_note)
+  values
+    ('customer', 'Amara Johnson', 'customer@minecore.io', '+234 809 112 3456', 'Nigeria',
+     'scrypt$16384$8$1$b1c9e7f0a2d4c6e8f0a1b2c3d4e5f607$9b62d26ef26be50476f2c3c30d94c05ec4d5f5dec8a6458a1376fea9da28f2823dd66490905426dc03106c6f80c31d07412252f7dc5ad689143271c2d4b8d4e9',
+     v_admin_id, 'active', 'verified', now(), '1.0', now(), false, 2,
+     'Seeded test customer. Change the default password after first sign-in.')
+  returning id into v_customer_id;
+
+  foreach v_coin in array array['USD','USDT','USDC','BTC','ETH','LTC','KAS','ETC','BNB','DOGE'] loop
+    insert into public.minecore_wallets (user_id, coin) values (v_customer_id, v_coin)
+    on conflict (user_id, coin) do nothing;
+  end loop;
+
+  perform public.minecore_wallet_credit(
+    v_customer_id, 'USD', 2500, 'adjustment', 'seed', 'seed-test-balance',
+    'Opening test balance for seeded customer');
+end;
+$$;
+
+-- Record terms acceptance for seeded accounts (no-op if already present).
 insert into public.minecore_terms_acceptances (user_id, document_slug, document_version)
 select id, 'terms', '1.0' from public.minecore_profiles
- where email in ('super@minecore.io', 'admin@minecore.io')
+ where lower(email) in ('super@minecore.io', 'admin@minecore.io', 'customer@minecore.io')
 on conflict do nothing;
 
 -- ---------------------------------------------------------------------
